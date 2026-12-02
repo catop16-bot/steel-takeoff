@@ -33,6 +33,10 @@ export class ViewState {
   height = 1;
   plane: WorkPlane = { origin: [0, 0, 0], normal: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] };
   readonly clip = [new THREE.Plane(), new THREE.Plane()];
+  /** 使用者的剖切面（def.clips） */
+  userClips: THREE.Plane[] = [];
+  /** 視圖深度＋剖切面（渲染用） */
+  allClip: THREE.Plane[] = this.clip;
   /** 平面視圖的高程、立面視圖的軸線位置 */
   baseYaw = -90;
   basePitch = 90;
@@ -81,13 +85,21 @@ export class ViewState {
         this.basePitch = 0;
         this.setClip(normal, dot(normal, origin), def.depthUp, def.depthDown);
       }
+    } else if (def.kind === 'custom' && def.frame) {
+      // 自訂視圖：相機沒有滾轉，依法向決定 yaw/pitch，再用相機的上方向重算 right/up
+      const f = cameraFrame(def.frame);
+      this.plane = f.plane;
+      this.baseYaw = f.yaw;
+      this.basePitch = f.pitch;
+      this.setClip(f.plane.normal, dot(f.plane.normal, f.plane.origin), def.depthUp, def.depthDown);
     } else {
       const lvl = p.levels.find((l) => l.id === def.levelId) ?? [...p.levels].sort((a, b) => a.elevation - b.elevation)[0];
       const z = lvl?.elevation ?? 0;
-      this.plane = { origin: [0, 0, z], normal: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] };
+      this.plane = def.workPlane ? { ...def.workPlane } : { origin: [0, 0, z], normal: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] };
       this.clip[0].set(new THREE.Vector3(0, 0, 1), 1e9);
       this.clip[1].set(new THREE.Vector3(0, 0, -1), 1e9);
     }
+    this.syncClips();
     if (fit) this.fit(p);
     if (!this.is3d) {
       this.cam.yaw = this.baseYaw;
@@ -95,6 +107,16 @@ export class ViewState {
       this.cam.ortho = true;
     }
     this.updateCamera();
+  }
+
+  /** 依 def.clips 更新剖切面（拖曳剖切面時也會直接呼叫） */
+  syncClips() {
+    this.userClips = (this.def.clips ?? []).map((c) => {
+      const n = norm(c.n);
+      // 保留 n·(x − p) ≤ 0 的一側
+      return new THREE.Plane(new THREE.Vector3(-n[0], -n[1], -n[2]), dot(n, c.p));
+    });
+    this.allClip = this.def.kind === '3d' ? this.userClips : [...this.clip, ...this.userClips];
   }
 
   private setClip(n: V3, d: number, up: number, down: number) {
@@ -139,7 +161,7 @@ export class ViewState {
       }
       this.cam.target = [c.x, c.y, pz];
       this.cam.distance = Math.max(2 * h, (2 * w) / aspect) * 1.12;
-    } else if (this.def.kind === 'elevation' && !this.rotatable) {
+    } else if ((this.def.kind === 'elevation' || this.def.kind === 'custom') && !this.rotatable) {
       const corners = boxCorners(box);
       let w = 0;
       let h = 0;
@@ -259,8 +281,9 @@ export class ViewState {
 
   /** 點是否在視圖深度範圍內 */
   inDepth(p: V3): boolean {
-    if (this.def.kind === '3d') return true;
     const v = new THREE.Vector3(p[0], p[1], p[2]);
+    for (const c of this.userClips) if (c.distanceToPoint(v) < -1) return false;
+    if (this.def.kind === '3d') return true;
     return this.clip[0].distanceToPoint(v) >= -1 && this.clip[1].distanceToPoint(v) >= -1;
   }
 
@@ -361,4 +384,26 @@ function boxCorners(b: THREE.Box3): V3[] {
   const out: V3[] = [];
   for (const x of [b.min.x, b.max.x]) for (const y of [b.min.y, b.max.y]) for (const z of [b.min.z, b.max.z]) out.push([x, y, z]);
   return out;
+}
+
+/**
+ * 任意平面的相機姿態：眼睛方向＝平面法向。相機沒有滾轉：
+ * 非水平面時「上」為世界 Z 在平面上的投影；水平面時依 right 決定 yaw（同平面視圖）。
+ */
+export function cameraFrame(f: { origin: V3; normal: V3; right: V3 }): { plane: WorkPlane; yaw: number; pitch: number } {
+  const n = norm(f.normal);
+  let yaw: number;
+  let pitch: number;
+  if (Math.abs(n[2]) < 0.999) {
+    yaw = Math.atan2(n[1], n[0]) / DEG;
+    pitch = Math.asin(Math.max(-1, Math.min(1, n[2]))) / DEG;
+  } else {
+    pitch = n[2] > 0 ? 90 : -90;
+    yaw = Math.atan2(f.right[1], f.right[0]) / DEG - 90;
+  }
+  const y = yaw * DEG;
+  const pp = pitch * DEG;
+  const up: V3 = norm([-Math.sin(pp) * Math.cos(y), -Math.sin(pp) * Math.sin(y), Math.cos(pp)]);
+  const right = norm(cross(up, n));
+  return { plane: { origin: f.origin, normal: n, right, up }, yaw, pitch };
 }

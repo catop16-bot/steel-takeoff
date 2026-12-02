@@ -8,7 +8,7 @@ import { app } from './core';
 import { closePaneFlow, joinPaneFlow, MIN_H, MIN_W, persistLayout, setLayout, showViewIn, splitPaneFlow, swapPaneFlow, toggleMaximize } from './panes';
 import { ui } from './ui';
 
-const KIND: Record<string, string> = { plan: '平面', elevation: '立面', '3d': '3D' };
+const KIND: Record<string, string> = { plan: '平面', elevation: '立面', '3d': '3D', custom: '自訂' };
 /** 窗格間邊界寬度（px），與 CSS .divider 一致 */
 const DIV = 5;
 

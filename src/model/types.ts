@@ -65,7 +65,27 @@ export interface Member {
   mark?: string;
   /** 多邊形鋼板頂點（同一平面） */
   points?: V3[];
+  /** 折梁：起點與終點之間的頂點（依序） */
+  path?: V3[];
+  /** 曲梁：弧上一點（起點、此點、終點三點定弧） */
+  arc?: V3;
   note?: string;
+}
+
+/**
+ * 輔助物件（Tekla construction objects）：輔助點、輔助線、輔助圓。
+ * 不列入算量，只用來定位與鎖點；隨專案儲存、可 Undo。
+ */
+export interface Construction {
+  id: string;
+  kind: 'point' | 'line' | 'circle';
+  /** 點的位置、線的起點、圓的圓心 */
+  a: V3;
+  /** 線的終點 */
+  b?: V3;
+  /** 圓的半徑與法向 */
+  radius?: number;
+  normal?: V3;
 }
 
 export interface GridAxis {
@@ -102,7 +122,22 @@ export interface Level {
   floorArea?: number;
 }
 
-export type ViewKind = 'plan' | 'elevation' | '3d';
+export type ViewKind = 'plan' | 'elevation' | '3d' | 'custom';
+
+/** 平面座標系（自訂視圖的視平面、3D 視圖的工作平面） */
+export interface PlaneDef {
+  origin: V3;
+  /** 指向觀看者 */
+  normal: V3;
+  right: V3;
+  up: V3;
+}
+
+/** 剖切面：通過 p，n 指向被剖除的一側 */
+export interface ClipPlane {
+  p: V3;
+  n: V3;
+}
 
 export interface CameraState {
   target: V3;
@@ -125,9 +160,20 @@ export interface ViewDef {
   depthUp: number;
   depthDown: number;
   camera?: CameraState;
+  /** 自訂視圖的視平面（kind = custom） */
+  frame?: PlaneDef;
+  /** 3D 視圖的工作平面（任意點、數值輸入落在此平面） */
+  workPlane?: PlaneDef;
+  /** 剖切面（最多 6 個） */
+  clips?: ClipPlane[];
 }
 
-export type ToolKey = MemberType;
+/** 建模工具的預設屬性鍵：各構件類型，加上折梁、曲梁（其構件類型由 memberType 決定） */
+export type ToolKey = MemberType | 'polybeam' | 'curvedbeam';
+export const TOOL_KEYS: ToolKey[] = [...MEMBER_TYPES, 'polybeam', 'curvedbeam'];
+export const TOOL_LABEL: Record<ToolKey, string> = { ...MEMBER_TYPE_LABEL, polybeam: '折梁', curvedbeam: '曲梁' };
+/** 折梁、曲梁可選的構件類型 */
+export const PATH_MEMBER_TYPES: MemberType[] = ['girder', 'beam', 'brace', 'purlin'];
 
 /** 圖紙放置的目標平面 */
 export type DrawingTarget = { kind: 'plan'; levelId: string } | { kind: 'elevation'; gridId: string; dir: 'x' | 'y'; label: string };
@@ -165,6 +211,8 @@ export interface MemberDefaults {
   cls: number;
   prefix: string;
   pos: MemberPosition;
+  /** 折梁、曲梁：建立出的構件類型（報表依此分類） */
+  memberType?: MemberType;
   /** 柱：底部、頂部參考樓層與偏移 */
   bottomLevelId?: string;
   bottomOffset?: number;
@@ -208,6 +256,8 @@ export interface Project {
   /** 斷面對照表（圖面編號 → 斷面），辨識梁柱時使用 */
   schedule: ScheduleRow[];
   customMaterials: Material[];
+  /** 輔助點、輔助線、輔助圓 */
+  constructions: Construction[];
   /** 視圖窗格版面（分割、大小、各窗格顯示的視圖），不進 Undo */
   layout?: LayoutNode;
 }
@@ -218,4 +268,4 @@ export interface ScheduleRow {
   type: MemberType | '';
 }
 
-export type Collection = 'members' | 'grids' | 'levels' | 'views' | 'drawings';
+export type Collection = 'members' | 'grids' | 'levels' | 'views' | 'drawings' | 'constructions';

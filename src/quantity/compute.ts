@@ -1,3 +1,4 @@
+import { isPathMember, pathLength, shapeSignature } from '../model/memberPath';
 import { densityOf, type Material } from '../catalog/materials';
 import { parseProfile } from '../catalog/parse';
 import type { Profile } from '../catalog/types';
@@ -137,8 +138,10 @@ export function computeMember(m: Member, ctx: QtyContext): MemberQty {
   }
 
   if (prof.thicknessOnly) return { ...base, error: `線形構件需要完整斷面（${m.profile} 只有厚度）` };
-  const length = memberLength(m);
+  // 折梁、曲梁：沿參考線的總長（曲梁為弧長）；形狀簽章讓編號區分不同形狀
+  const length = isPathMember(m) ? pathLength(m) : memberLength(m);
   if (!(length > 0)) return { ...base, error: '構件長度為 0' };
+  const shape = shapeSignature(m);
   const ends = ctx.paintIncludeEnds ? (2 * prof.area) / 1e6 : 0;
   const a = gridLocation(ctx.grids, m.start);
   const b = gridLocation(ctx.grids, m.end);
@@ -151,6 +154,7 @@ export function computeMember(m: Member, ctx: QtyContext): MemberQty {
     surface: (prof.perimeter * length) / 1e6 + ends,
     size: String(Math.round(length)),
     location: a === b ? a : `${a} → ${b}`,
+    ...(shape ? { shapeKey: shape } : {}),
   };
 }
 

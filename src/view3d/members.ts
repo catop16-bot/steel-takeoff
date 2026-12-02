@@ -2,13 +2,21 @@ import * as THREE from 'three';
 import { parseProfile } from '../catalog/parse';
 import { sectionOutline } from '../catalog/shapes';
 import type { Profile } from '../catalog/types';
-import { memberFrame } from '../geom/frame';
+import { memberFrame, type MemberFrame } from '../geom/frame';
+import { isPathMember, offsetSegments, refPoints } from '../model/memberPath';
 import { add, addScaled, cross, dot, norm, polygonNormal, sub, type V3 } from '../geom/vec';
 import type { Member, Project } from '../model/types';
 import { classColor, COLORS } from './colors';
 
-/** 拾取與鎖點用的構件幾何 */
-export interface MemberGeom {
+/** 定向包圍盒 */
+export interface OBB {
+  center: V3;
+  axes: [V3, V3, V3];
+  half: [number, number, number];
+}
+
+/** 拾取與鎖點用的構件幾何（center/axes/half 為第一段，相容舊程式） */
+export interface MemberGeom extends OBB {
   id: string;
   /** 參考線起訖（使用者點選的點） */
   start: V3;
@@ -16,12 +24,63 @@ export interface MemberGeom {
   /** 實際起訖（含偏移） */
   p0: V3;
   p1: V3;
-  /** 定向包圍盒 */
-  center: V3;
-  axes: [V3, V3, V3];
-  half: [number, number, number];
+  /** 參考線折線：直線兩點、折梁頂點、曲梁離散點；鋼板為封閉外框 */
+  path: V3[];
+  /** 每段的包圍盒（直線、鋼板只有一個） */
+  obbs: OBB[];
   plate?: V3[];
   error?: boolean;
+}
+
+const ZERO_OFF = { dx: 0, dy: 0, dz: 0 };
+
+/** 構件每段的局部座標：直線一段（含 Dx Dy Dz 偏移），折梁、曲梁依分段（只用 Dx） */
+export function memberFrames(m: Member, W: number, H: number): MemberFrame[] {
+  if (!isPathMember(m)) {
+    const f = memberFrame(m, W, H);
+    return f ? [f] : [];
+  }
+  const segs = offsetSegments(m);
+  // 折梁折點：兩側各段往外延伸 e = 彎曲方向的斷面半寬 × tan(轉角/2)，讓外側角接上（只影響顯示）
+  const ext = segs.map(() => [0, 0]);
+  if (m.path?.length) {
+    for (let i = 1; i < segs.length; i++) {
+      const d0 = norm(sub(segs[i - 1][1], segs[i - 1][0]));
+      const d1 = norm(sub(segs[i][1], segs[i][0]));
+      const c = Math.max(-1, Math.min(1, dot(d0, d1)));
+      const th = Math.acos(c);
+      if (th < 1e-3 || th > Math.PI - 0.2) continue;
+      const f0 = memberFrame({ start: segs[i - 1][0], end: segs[i - 1][1], pos: m.pos, offStart: ZERO_OFF, offEnd: ZERO_OFF }, W, H);
+      if (!f0) continue;
+      const bend = norm(sub(d1, [d0[0] * c, d0[1] * c, d0[2] * c]));
+      const e = (Math.abs(dot(bend, f0.w)) * W + Math.abs(dot(bend, f0.u)) * H) / 2 * Math.tan(th / 2);
+      ext[i - 1][1] = e;
+      ext[i][0] = e;
+    }
+  }
+  const out: MemberFrame[] = [];
+  segs.forEach(([a, b], i) => {
+    const d = norm(sub(b, a));
+    const f = memberFrame({ start: addScaled(a, d, -ext[i][0]), end: addScaled(b, d, ext[i][1]), pos: m.pos, offStart: ZERO_OFF, offEnd: ZERO_OFF }, W, H);
+    if (f) out.push(f);
+  });
+  return out;
+}
+
+function frameObb(f: MemberFrame, W: number, H: number): OBB {
+  const origin = add(f.p0, f.offset);
+  return { center: addScaled(origin, f.x, f.length / 2), axes: [f.w, f.u, f.x], half: [W / 2, H / 2, f.length / 2] };
+}
+
+function frameMatrix(f: MemberFrame): THREE.Matrix4 {
+  const origin = add(f.p0, f.offset);
+  const zL = [f.x[0] * f.length, f.x[1] * f.length, f.x[2] * f.length];
+  return new THREE.Matrix4().set(
+    f.w[0], f.u[0], zL[0], origin[0],
+    f.w[1], f.u[1], zL[1], origin[1],
+    f.w[2], f.u[2], zL[2], origin[2],
+    0, 0, 0, 1,
+  );
 }
 
 export type DisplayMode = 'solid' | 'wire' | 'line';
@@ -85,6 +144,8 @@ export class MemberLayer {
   private plateMats = new Map<string, THREE.MeshLambertMaterial>();
   private plateEdgeMat = new THREE.LineBasicMaterial({ color: COLORS.edge });
   private selected: ReadonlySet<string> = new Set();
+  /** 暫時隱藏的構件（實例矩陣縮成 0、鋼板不顯示、中心線不畫） */
+  private hidden: ReadonlySet<string> = new Set();
   private hover = '';
   mode: DisplayMode = 'solid';
 
@@ -172,29 +233,23 @@ export class MemberLayer {
     const H = prof.ok ? prof.profile.height : 0;
     const ok: { m: Member; mat: THREE.Matrix4 }[] = [];
     for (const m of list) {
-      const f = memberFrame(m, W, H);
-      if (!f || !pg) {
+      const frames = pg ? memberFrames(m, W, H) : [];
+      if (!frames.length) {
         this.geoms.set(m.id, this.lineGeom(m, true));
         continue;
       }
-      const origin = add(f.p0, f.offset);
-      const zL = [f.x[0] * f.length, f.x[1] * f.length, f.x[2] * f.length];
-      const mat = new THREE.Matrix4().set(
-        f.w[0], f.u[0], zL[0], origin[0],
-        f.w[1], f.u[1], zL[1], origin[1],
-        f.w[2], f.u[2], zL[2], origin[2],
-        0, 0, 0, 1,
-      );
-      ok.push({ m, mat });
+      // 折梁、曲梁：每段一個實例（Batch.ids 重複同一構件 id，上色照舊）；隱藏的用全 0 矩陣
+      for (const f of frames) ok.push({ m, mat: this.hidden.has(m.id) ? new THREE.Matrix4().makeScale(0, 0, 0) : frameMatrix(f) });
+      const obbs = frames.map((f) => frameObb(f, W, H));
       this.geoms.set(m.id, {
         id: m.id,
         start: m.start,
         end: m.end,
-        p0: f.p0,
-        p1: f.p1,
-        center: addScaled(origin, f.x, f.length / 2),
-        axes: [f.w, f.u, f.x],
-        half: [W / 2, H / 2, f.length / 2],
+        p0: frames[0].p0,
+        p1: frames[frames.length - 1].p1,
+        path: refPoints(m),
+        obbs,
+        ...obbs[0],
       });
     }
     if (!ok.length || !pg) return;
@@ -225,12 +280,19 @@ export class MemberLayer {
   }
 
   private lineGeom(m: Member, error: boolean): MemberGeom {
-    const mid: V3 = [(m.start[0] + m.end[0]) / 2, (m.start[1] + m.end[1]) / 2, (m.start[2] + m.end[2]) / 2];
-    const x = norm(sub(m.end, m.start));
-    const L = Math.hypot(...sub(m.end, m.start));
-    const u: V3 = Math.abs(x[2]) < 0.99 ? [0, 0, 1] : [1, 0, 0];
-    const w = norm(cross(u, x));
-    return { id: m.id, start: m.start, end: m.end, p0: m.start, p1: m.end, center: mid, axes: [w, norm(cross(x, w)), x], half: [50, 50, L / 2], error };
+    const path = refPoints(m);
+    const obbs: OBB[] = [];
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1];
+      const b = path[i];
+      const x = norm(sub(b, a));
+      const L = Math.hypot(...sub(b, a));
+      const u: V3 = Math.abs(x[2]) < 0.99 ? [0, 0, 1] : [1, 0, 0];
+      const w = norm(cross(u, x));
+      obbs.push({ center: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], axes: [w, norm(cross(x, w)), x], half: [50, 50, L / 2] });
+    }
+    if (!obbs.length) obbs.push({ center: m.start, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], half: [50, 50, 50] });
+    return { id: m.id, start: m.start, end: m.end, p0: m.start, p1: m.end, path, obbs, ...obbs[0], error };
   }
 
   private buildPlate(m: Member) {
@@ -280,15 +342,16 @@ export class MemberLayer {
       n[1] * (zOff + t / 2),
       n[2] * (zOff + t / 2),
     ]);
+    const obb: OBB = { center: c, axes: [ex, ey, n], half: [(maxX - minX) / 2, (maxY - minY) / 2, t / 2] };
     this.geoms.set(m.id, {
       id: m.id,
       start: pts[0],
       end: pts[1],
       p0: pts[0],
       p1: pts[1],
-      center: c,
-      axes: [ex, ey, n],
-      half: [(maxX - minX) / 2, (maxY - minY) / 2, t / 2],
+      path: [...pts, pts[0]],
+      obbs: [obb],
+      ...obb,
       plate: pts,
     });
     this.applyPlateState(m.id);
@@ -309,9 +372,10 @@ export class MemberLayer {
     const col: number[] = [];
     const err: number[] = [];
     for (const m of this.members.values()) {
+      if (this.hidden.has(m.id)) continue;
       const g = this.geoms.get(m.id);
       if (g?.error) {
-        err.push(...m.start, ...m.end);
+        for (const [a, b] of segPairs(refPoints(m))) err.push(...a, ...b);
         continue;
       }
       if (m.points?.length) {
@@ -323,9 +387,11 @@ export class MemberLayer {
         }
         continue;
       }
-      pos.push(...m.start, ...m.end);
       tmpC.set(this.selected.has(m.id) ? COLORS.selected : classColor(m.cls));
-      col.push(tmpC.r, tmpC.g, tmpC.b, tmpC.r, tmpC.g, tmpC.b);
+      for (const [a, b] of segPairs(g?.path ?? refPoints(m))) {
+        pos.push(...a, ...b);
+        col.push(tmpC.r, tmpC.g, tmpC.b, tmpC.r, tmpC.g, tmpC.b);
+      }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -360,7 +426,23 @@ export class MemberLayer {
     const sel = this.selected.has(id) || this.hover === id;
     (g.userData.mesh as THREE.Mesh).material = this.plateMat(classColor(g.userData.cls), sel);
     (g.userData.mesh as THREE.Mesh).visible = this.mode === 'solid';
-    g.visible = this.mode !== 'line';
+    g.visible = this.mode !== 'line' && !this.hidden.has(id);
+  }
+
+  /** 設定暫時隱藏的構件，只重建受影響的斷面批次 */
+  setHidden(h: ReadonlySet<string>) {
+    const prev = this.hidden;
+    this.hidden = h;
+    const touched = new Set<string>();
+    for (const id of new Set([...prev, ...h])) {
+      if (prev.has(id) === h.has(id)) continue;
+      const k = this.memberProfile.get(id);
+      if (!k) continue;
+      if (k.startsWith('plate:')) this.applyPlateState(id);
+      else touched.add(k);
+    }
+    for (const k of touched) this.rebuildProfile(k);
+    this.rebuildLines();
   }
 
   private applyMode(b: Batch) {
@@ -427,15 +509,17 @@ export class MemberLayer {
   bounds(): THREE.Box3 {
     const box = new THREE.Box3();
     for (const g of this.geoms.values()) {
+      if (this.hidden.has(g.id)) continue;
       box.expandByPoint(new THREE.Vector3(...g.p0));
       box.expandByPoint(new THREE.Vector3(...g.p1));
+      for (const p of g.path) box.expandByPoint(new THREE.Vector3(...p));
     }
     return box;
   }
 }
 
 /** 射線與定向包圍盒相交，回傳距離或 null */
-export function rayOBB(origin: V3, dir: V3, g: MemberGeom): number | null {
+export function rayOBB(origin: V3, dir: V3, g: OBB): number | null {
   let tMin = -Infinity;
   let tMax = Infinity;
   const d = sub(g.center, origin);
@@ -457,7 +541,7 @@ export function rayOBB(origin: V3, dir: V3, g: MemberGeom): number | null {
 }
 
 /** 包圍盒 8 個角點 */
-export function obbCorners(g: MemberGeom): V3[] {
+export function obbCorners(g: OBB): V3[] {
   const out: V3[] = [];
   for (const sx of [-1, 1])
     for (const sy of [-1, 1])
@@ -477,7 +561,7 @@ const ghostMat = new THREE.MeshLambertMaterial({ color: COLORS.preview, transpar
 const ghostEdgeMat = new THREE.LineBasicMaterial({ color: COLORS.preview });
 
 /** 繪製中的構件預覽（半透明實體＋外框） */
-export function ghostMember(m: Pick<Member, 'profile' | 'start' | 'end' | 'pos' | 'offStart' | 'offEnd'>): THREE.Object3D | null {
+export function ghostMember(m: Pick<Member, 'profile' | 'start' | 'end' | 'pos' | 'offStart' | 'offEnd' | 'path' | 'arc'>): THREE.Object3D | null {
   let pg = ghostCache.get(m.profile);
   const prof = parseProfile(m.profile);
   if (pg === undefined) {
@@ -485,21 +569,61 @@ export function ghostMember(m: Pick<Member, 'profile' | 'start' | 'end' | 'pos' 
     ghostCache.set(m.profile, pg);
   }
   if (!pg || !prof.ok) return null;
-  const f = memberFrame(m, prof.profile.width, prof.profile.height);
-  if (!f) return null;
-  const o = add(f.p0, f.offset);
-  const mat = new THREE.Matrix4().set(
-    f.w[0], f.u[0], f.x[0] * f.length, o[0],
-    f.w[1], f.u[1], f.x[1] * f.length, o[1],
-    f.w[2], f.u[2], f.x[2] * f.length, o[2],
-    0, 0, 0, 1,
-  );
-  const g = new THREE.Group();
-  const mesh = new THREE.Mesh(pg.mesh, ghostMat);
-  const edges = new THREE.LineSegments(pg.edges, ghostEdgeMat);
-  g.add(mesh, edges);
-  g.matrixAutoUpdate = false;
-  g.matrix.copy(mat);
-  g.userData.shared = true;
-  return g;
+  const frames = memberFrames(m as Member, prof.profile.width, prof.profile.height);
+  if (!frames.length) return null;
+  // 每段一組（幾何共用，不能被 dispose）
+  const root = new THREE.Group();
+  root.userData.shared = true;
+  for (const f of frames.slice(0, 200)) {
+    const g = new THREE.Group();
+    g.add(new THREE.Mesh(pg.mesh, ghostMat), new THREE.LineSegments(pg.edges, ghostEdgeMat));
+    g.matrixAutoUpdate = false;
+    g.matrix.copy(frameMatrix(f));
+    root.add(g);
+  }
+  return root;
+}
+
+/** 折線相鄰點兩兩成段 */
+export function segPairs(pts: V3[]): [V3, V3][] {
+  const out: [V3, V3][] = [];
+  for (let i = 1; i < pts.length; i++) out.push([pts[i - 1], pts[i]]);
+  return out;
+}
+
+const geomPtCache = new WeakMap<Member, V3[]>();
+
+/**
+ * 幾何點（Tekla「鎖到幾何點」）：斷面外形的角點，放在構件兩端。
+ * 圓角離散點不算（只取轉角大於 40° 的頂點）。
+ */
+export function geometryPoints(m: Member): V3[] {
+  const hit = geomPtCache.get(m);
+  if (hit) return hit;
+  const out: V3[] = [];
+  const r = parseProfile(m.profile);
+  if (r.ok && !r.profile.thicknessOnly && !m.points?.length) {
+    const outer = sectionOutline(r.profile.kind, r.profile.dims).outer;
+    const corners: [number, number][] = [];
+    for (let i = 0; i < outer.length; i++) {
+      const a = outer[(i + outer.length - 1) % outer.length];
+      const b = outer[i];
+      const c = outer[(i + 1) % outer.length];
+      const ang = Math.abs(Math.atan2((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]), (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])));
+      if (ang > (40 * Math.PI) / 180) corners.push([b[0], b[1]]);
+    }
+    const frames = memberFrames(m, r.profile.width, r.profile.height);
+    if (frames.length) {
+      const f0 = frames[0];
+      const f1 = frames[frames.length - 1];
+      const o0 = add(f0.p0, f0.offset);
+      const o1 = addScaled(add(f1.p0, f1.offset), f1.x, f1.length);
+      for (const [x, y] of corners) {
+        out.push(addScaled(addScaled(o0, f0.w, x), f0.u, y));
+        out.push(addScaled(addScaled(o1, f1.w, x), f1.u, y));
+      }
+    }
+  }
+  geomPtCache.set(m, out);
+  return out;
 }

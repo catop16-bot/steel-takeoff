@@ -1,8 +1,8 @@
 import { useSignal } from '@preact/signals';
 import { useMemo } from 'preact/hooks';
-import { findDuplicates, transformMember, translate } from '../../model/edit';
+import { findDuplicates } from '../../model/edit';
+import { arraySelection } from '../../model/selection';
 import { store } from '../../model/store';
-import type { Member } from '../../model/types';
 import { toast, ui } from '../ui';
 import { Modal } from './Modal';
 
@@ -18,11 +18,8 @@ export function ArrayDialog() {
   const nums = [dx.value, dy.value, dz.value, n.value].map(Number);
   const bad = nums.some((v) => !Number.isFinite(v)) || !(nums[3] >= 1 && nums[3] <= 200 && Number.isInteger(nums[3])) || (nums[0] === 0 && nums[1] === 0 && nums[2] === 0);
   const run = () => {
-    const ms = store.p.members.filter((m) => sel.has(m.id));
-    const out: Member[] = [];
-    for (let k = 1; k <= nums[3]; k++) for (const m of ms) out.push(transformMember(m, translate([nums[0] * k, nums[1] * k, nums[2] * k]), { copy: true }));
-    store.add('members', out, `陣列複製 ${out.length} 支構件`);
-    toast(`已複製 ${out.length} 支構件`);
+    const n = arraySelection([nums[0], nums[1], nums[2]], nums[3]);
+    toast(`已複製 ${n} 個物件`);
     close();
   };
   const f = (label: string, sig: { value: string }) => (

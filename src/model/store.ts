@@ -128,10 +128,11 @@ class Store {
   }
 
   private afterChange(changes: Change[]) {
-    // 被刪除的構件移出選取
+    // 被刪除的構件、輔助物件移出選取
     const sel = this.selection.peek();
     if (sel.size) {
-      const alive = new Set(this.project.peek().members.map((m) => m.id));
+      const p = this.project.peek();
+      const alive = new Set([...p.members.map((m) => m.id), ...p.constructions.map((c) => c.id)]);
       const kept = [...sel].filter((id) => alive.has(id));
       if (kept.length !== sel.size) this.selection.value = new Set(kept);
     }

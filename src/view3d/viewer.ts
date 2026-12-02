@@ -7,7 +7,10 @@ import { ui } from '../app/ui';
 import { findPane, leaves } from '../model/layout';
 import { COLORS } from './colors';
 import { DrawingLayer } from './drawings';
-import { MemberLayer, obbCorners, type MemberGeom } from './members';
+import { MemberLayer, obbCorners, type MemberGeom, type OBB } from './members';
+import { ConstructionLayer } from './constructions';
+import { constructionSegments } from '../model/construction';
+import { constructionHandles, memberHandles, type Handle } from '../model/handles';
 import { buildOverlay, disposeGroup, type ViewOverlay } from './overlay';
 import { ViewState, type Ray } from './view';
 
@@ -66,7 +69,10 @@ export class Viewer {
   readonly members = new MemberLayer();
   readonly drawings = new DrawingLayer(() => this.requestRender());
   /** 繪製中的預覽（橡皮筋構件） */
+  readonly constructions = new ConstructionLayer();
   readonly preview = new THREE.Group();
+  /** 鎖點導引線（延伸線） */
+  readonly guides = new THREE.Group();
   /** 選取構件的參考線與端點把手 */
   private handles = new THREE.Group();
   private light = new THREE.DirectionalLight(0xffffff, 1.6);
@@ -89,7 +95,7 @@ export class Viewer {
     this.renderer.localClippingEnabled = false;
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f96, 1.5));
     this.scene.add(this.light, this.light.target);
-    this.scene.add(this.members.root, this.drawings.root, this.preview, this.handles);
+    this.scene.add(this.members.root, this.constructions.root, this.drawings.root, this.preview, this.handles, this.guides);
 
     store.subscribe((c, p) => this.onProject(c, p));
     effect(() => {
@@ -97,8 +103,20 @@ export class Viewer {
       this.updateHandles();
       this.requestRender();
     });
+    // 輔助物件：專案、選取、顯示開關、隱藏變動時重畫
+    effect(() => {
+      void store.project.value;
+      this.constructions.sync(store.p.constructions, store.selection.value, ui.hidden.value, ui.showConstructions.value);
+      this.updateHandles();
+      this.requestRender();
+    });
     effect(() => {
       this.members.setMode(ui.displayMode.value);
+      this.requestRender();
+    });
+    effect(() => {
+      this.members.setHidden(ui.hidden.value);
+      this.updateHandles();
       this.requestRender();
     });
     effect(() => {
@@ -138,6 +156,18 @@ export class Viewer {
         pane.overlay = null;
       }
       this.bindPanes();
+    } else if (changes.length && changes.every((c) => c.coll === 'views' && c.before && c.after && lightViewChange(c.before as ViewDef, c.after as ViewDef))) {
+      // 只改剖切面、工作平面、相機：只更新那個視圖，不重建全部
+      for (const c of changes) {
+        if (c.coll !== 'views') continue;
+        const vs = this.views.get(c.id);
+        if (!vs) continue;
+        const before = c.before as ViewDef;
+        vs.def = c.after as ViewDef;
+        if (JSON.stringify(before.workPlane) !== JSON.stringify(vs.def.workPlane)) vs.sync(p);
+        else vs.syncClips();
+        for (const pane of this.panes.values()) if (pane.vs === vs) this.rebuildOverlay(pane);
+      }
     } else {
       const mem = changes.filter((c): c is { coll: 'members'; id: string; before?: Member; after?: Member } => c.coll === 'members');
       if (mem.length) this.members.update(mem.map((c) => ({ id: c.id, before: c.before, after: c.after })));
@@ -248,9 +278,23 @@ export class Viewer {
       pane.overlay = null;
     }
     if (!pane.vs) return;
-    pane.overlay = buildOverlay(pane.vs, store.p);
+    const cs = ui.clipSel.peek();
+    pane.overlay = buildOverlay(pane.vs, store.p, cs && cs.viewId === pane.vs.def.id ? cs.i : -1);
     pane.overlay.group.visible = false;
     this.scene.add(pane.overlay.group);
+  }
+
+  /** 重建顯示某個視圖（依 id）的窗格疊加層，例如剖切面選取改變時 */
+  refreshViewId(viewId: string) {
+    for (const pane of this.panes.values()) if (pane.vs?.def.id === viewId) this.rebuildOverlay(pane);
+    this.requestRender();
+  }
+
+  /** 視圖定義在本地改了（例如拖曳剖切面中）：重算裁切並重建顯示該視圖的窗格疊加層 */
+  refreshView(vs: ViewState) {
+    vs.syncClips();
+    for (const pane of this.panes.values()) if (pane.vs === vs) this.rebuildOverlay(pane);
+    this.requestRender();
   }
 
   activePane(): Pane | undefined {
@@ -406,8 +450,8 @@ export class Viewer {
   private depthRange(vs: ViewState, r: Ray): [number, number] {
     let lo = -Infinity;
     let hi = Infinity;
-    if (vs.def.kind === '3d') return [lo, hi];
-    for (const pl of vs.clip) {
+    // 3D 視圖沒有深度範圍，但剖切面仍要算
+    for (const pl of vs.def.kind === '3d' ? vs.userClips : vs.allClip) {
       const n: V3 = [pl.normal.x, pl.normal.y, pl.normal.z];
       const a = dot(n, r.origin) + pl.constant;
       const b = dot(n, r.dir);
@@ -430,25 +474,61 @@ export class Viewer {
     let best: Hit | null = null;
     const lineMode = ui.displayMode.peek() === 'line';
     const allow = ui.selectable.peek();
+    const hidden = ui.hidden.peek();
+    // 輔助物件很細，游標 6 px 內就優先選它
+    const aux = allow.has('construction') ? this.pickConstruction(vs, px, py) : null;
+    if (aux) return aux;
     for (const g of this.members.geoms.values()) {
       const mt = this.members.memberOf(g.id)?.type;
-      if (mt && !allow.has(mt)) continue;
+      if ((mt && !allow.has(mt)) || hidden.has(g.id)) continue;
       if (lineMode || g.error) {
-        const d = this.screenDistToSegment(vs, px, py, g.start, g.end);
-        if (d !== null && d.dist < 6) {
-          const pt = d.point;
-          const t = dot([pt[0] - r.origin[0], pt[1] - r.origin[1], pt[2] - r.origin[2]], r.dir);
-          if (t >= lo - 1 && t <= hi + 1 && (!best || t < best.t)) best = { id: g.id, t, point: pt };
+        for (let i = 1; i < g.path.length; i++) {
+          const d = this.screenDistToSegment(vs, px, py, g.path[i - 1], g.path[i]);
+          if (d !== null && d.dist < 6) {
+            const pt = d.point;
+            const t = dot([pt[0] - r.origin[0], pt[1] - r.origin[1], pt[2] - r.origin[2]], r.dir);
+            if (t >= lo - 1 && t <= hi + 1 && (!best || t < best.t)) best = { id: g.id, t, point: pt };
+          }
         }
         continue;
       }
-      const span = rayOBBSpan(r, g);
-      if (!span) continue;
-      const t0 = Math.max(span[0], lo);
-      const t1 = Math.min(span[1], hi);
-      if (t0 > t1 || t1 < 0) continue;
-      const t = Math.max(t0, 0);
-      if (!best || t < best.t) best = { id: g.id, t, point: addScaled(r.origin, r.dir, t) };
+      for (const ob of g.obbs) {
+        const span = rayOBBSpan(r, ob);
+        if (!span) continue;
+        const t0 = Math.max(span[0], lo);
+        const t1 = Math.min(span[1], hi);
+        if (t0 > t1 || t1 < 0) continue;
+        const t = Math.max(t0, 0);
+        if (!best || t < best.t) best = { id: g.id, t, point: addScaled(r.origin, r.dir, t) };
+      }
+    }
+    return best;
+  }
+
+  /** 游標附近的輔助物件（點 7 px、線 6 px，須在視圖深度內） */
+  pickConstruction(vs: ViewState, px: number, py: number): Hit | null {
+    if (!ui.showConstructions.peek()) return null;
+    let best: Hit | null = null;
+    let bd = 7;
+    for (const c of this.constructions.items.values()) {
+      if (c.kind === 'point') {
+        if (!vs.inDepth(c.a)) continue;
+        const s = vs.project(c.a);
+        if (s[2] > 1) continue;
+        const d = Math.hypot(s[0] - px, s[1] - py);
+        if (d < bd) {
+          bd = d;
+          best = { id: c.id, t: 0, point: c.a };
+        }
+        continue;
+      }
+      for (const [a, b] of constructionSegments(c)) {
+        const d = this.screenDistToSegment(vs, px, py, a, b);
+        if (d && d.dist < Math.min(bd, 6) && vs.inDepth(d.point)) {
+          bd = d.dist;
+          best = { id: c.id, t: 0, point: d.point };
+        }
+      }
     }
     return best;
   }
@@ -477,11 +557,34 @@ export class Viewer {
     const maxY = Math.max(y0, y1);
     const out: string[] = [];
     const allow = ui.selectable.peek();
+    const hidden = ui.hidden.peek();
+    const inBox = (pts: V3[]) => {
+      let ax = Infinity;
+      let bx = -Infinity;
+      let ay = Infinity;
+      let by = -Infinity;
+      for (const p of pts) {
+        const s = vs.project(p);
+        if (s[2] > 1) return false;
+        ax = Math.min(ax, s[0]);
+        bx = Math.max(bx, s[0]);
+        ay = Math.min(ay, s[1]);
+        by = Math.max(by, s[1]);
+      }
+      return window ? ax >= minX && bx <= maxX && ay >= minY && by <= maxY : ax <= maxX && bx >= minX && ay <= maxY && by >= minY;
+    };
+    if (allow.has('construction') && ui.showConstructions.peek()) {
+      for (const c of this.constructions.items.values()) {
+        const pts = c.kind === 'point' ? [c.a] : constructionSegments(c).flat();
+        if (!pts.some((p) => vs.inDepth(p))) continue;
+        if (inBox(pts)) out.push(c.id);
+      }
+    }
     for (const g of this.members.geoms.values()) {
       const mt = this.members.memberOf(g.id)?.type;
-      if (mt && !allow.has(mt)) continue;
+      if ((mt && !allow.has(mt)) || hidden.has(g.id)) continue;
       if (!this.segmentInDepth(vs, g)) continue;
-      const pts = ui.displayMode.peek() === 'line' || g.error ? [g.start, g.end] : obbCorners(g);
+      const pts = ui.displayMode.peek() === 'line' || g.error ? g.path : g.obbs.flatMap(obbCorners);
       let ax = Infinity;
       let bx = -Infinity;
       let ay = Infinity;
@@ -505,8 +608,12 @@ export class Viewer {
 
   /** 構件包圍盒是否有部分在視圖深度內（兩裁切面平行，各自檢查最大值即可） */
   segmentInDepth(vs: ViewState, g: MemberGeom): boolean {
-    if (vs.def.kind === '3d') return true;
-    for (const pl of vs.clip) {
+    return g.obbs.some((ob) => this.obbInDepth(vs, ob));
+  }
+
+  /** 單一包圍盒是否有部分在視圖深度內 */
+  obbInDepth(vs: ViewState, g: OBB): boolean {
+    for (const pl of vs.def.kind === '3d' ? vs.userClips : vs.allClip) {
       const n: V3 = [pl.normal.x, pl.normal.y, pl.normal.z];
       const ext = Math.abs(dot(n, g.axes[0])) * g.half[0] + Math.abs(dot(n, g.axes[1])) * g.half[1] + Math.abs(dot(n, g.axes[2])) * g.half[2];
       if (dot(n, g.center) + pl.constant + ext < 0) return false;
@@ -516,6 +623,45 @@ export class Viewer {
 
   // ---------- 選取把手 ----------
 
+  /** 目前選取物件的把手（直接修改用；選太多時不顯示） */
+  selectionHandles(): Handle[] {
+    const sel = store.selection.peek();
+    if (!sel.size || sel.size > 300) return [];
+    const hidden = ui.hidden.peek();
+    const out: Handle[] = [];
+    for (const id of sel) {
+      if (hidden.has(id)) continue;
+      const m = this.members.memberOf(id);
+      if (m) {
+        out.push(...memberHandles(m));
+        continue;
+      }
+      const c = this.constructions.items.get(id);
+      if (c) out.push(...constructionHandles(c));
+    }
+    return out;
+  }
+
+  /** 游標 8 px 內的把手（需在視圖深度內） */
+  pickHandle(pane: Pane, px: number, py: number): Handle | null {
+    const vs = pane.vs;
+    if (!vs) return null;
+    let best: Handle | null = null;
+    let bd = 8;
+    for (const h of this.selectionHandles()) {
+      if (!vs.inDepth(h.p)) continue;
+      const s = vs.project(h.p);
+      if (s[2] > 1) continue;
+      const d = Math.hypot(s[0] - px, s[1] - py);
+      // 同距離時折點、端點優先於中點
+      if (d < bd - (h.style === 'mid' ? 0.5 : 0) || (d <= bd && best?.style === 'mid' && h.style !== 'mid')) {
+        bd = d;
+        best = h;
+      }
+    }
+    return best;
+  }
+
   private updateHandles() {
     for (const c of [...this.handles.children]) {
       this.handles.remove(c);
@@ -524,34 +670,27 @@ export class Viewer {
     const sel = store.selection.peek();
     if (!sel.size || sel.size > 300) return;
     const line: number[] = [];
-    const s: number[] = [];
-    const e: number[] = [];
     for (const id of sel) {
       const g = this.members.geoms.get(id);
-      if (!g) continue;
-      if (g.plate) {
-        for (let i = 0; i < g.plate.length; i++) line.push(...g.plate[i], ...g.plate[(i + 1) % g.plate.length]);
-        s.push(...g.plate[0]);
-        continue;
-      }
-      line.push(...g.start, ...g.end);
-      s.push(...g.start);
-      e.push(...g.end);
+      if (!g || ui.hidden.peek().has(id)) continue;
+      for (let i = 1; i < g.path.length; i++) line.push(...g.path[i - 1], ...g.path[i]);
     }
     const lg = new THREE.BufferGeometry();
     lg.setAttribute('position', new THREE.Float32BufferAttribute(line, 3));
     const l = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: COLORS.edgeSelected, depthTest: false, transparent: true }));
     l.renderOrder = 10;
     l.frustumCulled = false;
-    const mk = (arr: number[], color: string) => {
+    const mk = (arr: number[], color: string, size = 9) => {
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
-      const pts = new THREE.Points(g, new THREE.PointsMaterial({ color, size: 9, sizeAttenuation: false, depthTest: false, transparent: true }));
+      const pts = new THREE.Points(g, new THREE.PointsMaterial({ color, size, sizeAttenuation: false, depthTest: false, transparent: true }));
       pts.renderOrder = 11;
       pts.frustumCulled = false;
       return pts;
     };
-    this.handles.add(l, mk(s, '#f2d600'), mk(e, '#d63bd6'));
+    const by: Record<Handle['style'], number[]> = { start: [], end: [], mid: [], vertex: [] };
+    for (const h of this.selectionHandles()) by[h.style].push(...h.p);
+    this.handles.add(l, mk(by.mid, '#3d7bd9', 7), mk(by.vertex, '#ffffff', 8), mk(by.start, '#f2d600'), mk(by.end, '#d63bd6'));
   }
 
   // ---------- 繪製 ----------
@@ -599,7 +738,7 @@ export class Viewer {
       rd.setScissor(x, h - y - ph, pw, ph);
       rd.setClearColor(vs.is3d ? COLORS.bg3d : COLORS.bgPlan, 1);
       rd.clear();
-      rd.clippingPlanes = vs.clip;
+      rd.clippingPlanes = vs.allClip;
       this.drawings.setPass(vs.is3d);
       for (const p of this.panes.values()) if (p.overlay) p.overlay.group.visible = p === pane;
       // 頭燈：跟著相機方向，略偏左上
@@ -641,12 +780,12 @@ export class Viewer {
       for (const g of this.members.geoms.values()) {
         if (n >= 600) break;
         const m = this.members.memberOf(g.id);
-        if (!m || !this.segmentInDepth(vs, g)) continue;
+        if (!m || ui.hidden.peek().has(g.id) || !this.segmentInDepth(vs, g)) continue;
         let pos: V3;
         if (g.plate) {
           const c = g.plate.reduce<V3>((a, p) => [a[0] + p[0], a[1] + p[1], a[2] + p[2]], [0, 0, 0]);
           pos = [c[0] / g.plate.length, c[1] / g.plate.length, c[2] / g.plate.length];
-        } else pos = [(g.start[0] + g.end[0]) / 2, (g.start[1] + g.end[1]) / 2, (g.start[2] + g.end[2]) / 2];
+        } else pos = pathMidpoint(g.path);
         const s = vs.project(pos);
         if (s[2] > 1 || s[0] < 0 || s[1] < 0 || s[0] > vs.width || s[1] > vs.height) continue;
         const text = mode === 'mark' ? m.mark || '?' : m.profile;
@@ -669,7 +808,7 @@ export class Viewer {
 }
 
 /** 射線與定向包圍盒的進出參數 */
-export function rayOBBSpan(r: Ray, g: MemberGeom): [number, number] | null {
+export function rayOBBSpan(r: Ray, g: OBB): [number, number] | null {
   let tMin = -Infinity;
   let tMax = Infinity;
   const d: V3 = [g.center[0] - r.origin[0], g.center[1] - r.origin[1], g.center[2] - r.origin[2]];
@@ -693,4 +832,29 @@ export function rayOBBSpan(r: Ray, g: MemberGeom): [number, number] | null {
 export function isTyping(e: KeyboardEvent): boolean {
   const t = e.target as HTMLElement | null;
   return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+}
+
+/** 折線長度一半處的點（標註位置） */
+export function pathMidpoint(path: V3[]): V3 {
+  if (path.length < 2) return path[0] ?? [0, 0, 0];
+  let total = 0;
+  for (let i = 1; i < path.length; i++) total += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1], path[i][2] - path[i - 1][2]);
+  let acc = 0;
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1];
+    const b = path[i];
+    const l = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    if (acc + l >= total / 2 && l > 0) {
+      const t = (total / 2 - acc) / l;
+      return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    }
+    acc += l;
+  }
+  return path[path.length - 1];
+}
+
+/** 視圖定義只有剖切面、工作平面、相機不同（不必重建全部） */
+export function lightViewChange(a: ViewDef, b: ViewDef): boolean {
+  const strip = (v: ViewDef) => JSON.stringify({ ...v, camera: undefined, clips: undefined, workPlane: undefined });
+  return strip(a) === strip(b);
 }

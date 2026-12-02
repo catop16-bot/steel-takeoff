@@ -1,175 +1,182 @@
 import { ui } from '../app/ui';
+import { SNAP_LABEL, snapOnce, snapSettings, type SnapKind, type SnapSwitch } from '../app/snapSettings';
 import { segIntersect } from '../drawing/snapIndex';
 import { levelAt } from '../geom/grid';
+import { arcFrom3, arcPointAt, type PlaneFrame } from '../geom/lines';
 import { addScaled, dot, lerp, sub, type V3 } from '../geom/vec';
+import { circleQuadrants, constructionSegments } from '../model/construction';
+import { controlPoints, isCurved } from '../model/memberPath';
 import { store } from '../model/store';
-import type { DrawingItem } from '../view3d/drawings';
+import { geometryPoints, type MemberGeom } from '../view3d/members';
 import type { Pane, Viewer } from '../view3d/viewer';
+import type { ViewState } from '../view3d/view';
+import { effectiveSwitches, R_POINT, resolveSnap, type PtCand, type SegCand, type Snap } from './snapCore';
 
-export type SnapKind = 'end' | 'mid' | 'grid' | 'int' | 'cen' | 'line' | 'free';
-
-export interface Snap {
-  p: V3;
-  kind: SnapKind;
-  /** 螢幕位置 */
-  sx: number;
-  sy: number;
-  /** 鎖到圖紙時：圖紙 id 與局部座標 */
-  drawingId?: string;
-  local?: [number, number];
-}
+export { SNAP_LABEL };
+export type { Snap, SnapKind };
 
 export interface SnapOpts {
+  /** 上一點（垂足、正交、相對輸入的基準） */
   prev?: V3;
-  /** 只鎖模型（軸線、構件）或只鎖圖紙 */
+  /** 只鎖模型（軸線、構件、輔助物件）或只鎖圖紙 */
   only?: 'model' | 'drawing';
 }
 
-export const SNAP_LABEL: Record<SnapKind, string> = {
-  end: '端點',
-  mid: '中點',
-  grid: '軸線交點',
-  int: '交點',
-  cen: '圓心',
-  line: '線上',
-  free: '自由點',
-};
-
-const R_POINT = 13;
-const R_LINE = 8;
-const RANK: Record<SnapKind, number> = { end: 0, int: 1, grid: 1, cen: 2, mid: 3, line: 4, free: 5 };
-
 /**
- * 找游標附近的鎖點。
- * 平面、立面視圖的鎖點一律投影到工作平面上（同 Tekla 鎖點深度「平面」），
- * 避免在 2FL 平面點到下層柱底而得到 Z=0 的點。
+ * 找游標附近的鎖點（仿 Tekla 鎖點開關）。
+ * 依「物件類」開關收集候選點與線，交給 snapCore 依「點類」開關與優先序判斷。
+ * 深度「平面」時，平面、立面視圖的點一律投影到工作平面（避免在 2FL 平面點到下層柱底得到 Z=0）。
  */
 export function findSnap(viewer: Viewer, pane: Pane, px: number, py: number, opts: SnapOpts = {}): Snap | null {
-  const s = rawSnap(viewer, pane, px, py, opts);
-  const vs = pane.vs;
-  if (!s || !vs || vs.is3d) return s;
-  const { origin, normal } = vs.plane;
-  return { ...s, p: addScaled(s.p, normal, -dot(sub(s.p, origin), normal)) };
-}
-
-function rawSnap(viewer: Viewer, pane: Pane, px: number, py: number, opts: SnapOpts): Snap | null {
   const vs = pane.vs;
   if (!vs) return null;
-  const st = ui.snaps.peek();
+  const st = snapSettings.peek();
+  const pt = effectiveSwitches(st.pt, snapOnce.peek());
   const useModel = opts.only !== 'drawing';
-  const useDrawing = opts.only !== 'model' && (st.drawing || opts.only === 'drawing');
-  let best = null as Snap | null;
-  let bestD = R_POINT;
-  const consider = (p: V3, kind: SnapKind, extra?: Partial<Snap>) => {
-    const s = vs.project(p);
-    if (s[2] > 1) return;
-    const d = Math.hypot(s[0] - px, s[1] - py);
-    if (d < bestD - 0.5 || (best && Math.abs(d - bestD) <= 0.5 && RANK[kind] < RANK[best.kind])) {
-      bestD = d;
-      best = { p, kind, sx: s[0], sy: s[1], ...extra };
-    }
-  };
-  const ov = pane.overlay;
-  const geoms = viewer.members.geoms;
+  const useDrawing = opts.only !== 'model' && (st.obj.drawing || opts.only === 'drawing');
+  const points: PtCand[] = [];
+  const segs: SegCand[] = [];
   if (useModel) {
-    if (st.grid && ov) for (const n of ov.nodes) consider(n, 'grid');
-    if (st.end || st.mid) {
-      for (const g of geoms.values()) {
-        if (!viewer.segmentInDepth(vs, g)) continue;
-        if (g.plate) {
-          for (let i = 0; i < g.plate.length; i++) {
-            if (st.end) consider(g.plate[i], 'end');
-            if (st.mid) consider(lerp(g.plate[i], g.plate[(i + 1) % g.plate.length], 0.5), 'mid');
-          }
-          continue;
-        }
-        if (st.end) {
-          consider(g.start, 'end');
-          consider(g.end, 'end');
-        }
-        if (st.mid) consider(lerp(g.start, g.end, 0.5), 'mid');
-      }
+    const ov = pane.overlay;
+    if (st.obj.grid && ov) {
+      // 自訂視圖、剖切面：只鎖深度內的軸線
+      const filter = vs.def.kind === 'custom' || (vs.def.clips?.length ?? 0) > 0;
+      for (const n of ov.nodes) if (!filter || vs.inDepth(n)) points.push({ p: n, kind: 'grid' });
+      for (const l of ov.lines) if (!filter || segInDepth(vs, l.a, l.b)) segs.push({ a: l.a, b: l.b, ext: false });
     }
+    if (st.obj.member) collectMembers(viewer, vs, px, py, pt, points, segs);
+    if (st.obj.construction && ui.showConstructions.peek()) collectConstructions(vs, points, segs);
   }
+  if (useDrawing) collectDrawings(viewer, vs, px, py, pt, points, segs);
 
-  // 圖紙：端點、中點、圓心、交點
-  const dq: { it: DrawingItem; segs: [number, number, number, number][] }[] = [];
-  if (useDrawing) {
-    const ray = vs.ray(px, py);
-    const wpp = vs.worldPerPixel();
-    for (const it of viewer.drawings.snappable(vs)) {
-      const f = it.frame!;
-      const hit = vs.rayPlane(ray, { origin: f.origin, normal: f.normal, right: f.right, up: f.up });
-      if (!hit) continue;
-      const [lx, ly] = viewer.drawings.toLocal(it, hit);
-      const r = (R_POINT * wpp) / it.ref.scale;
-      const q = viewer.drawings.snapIndex(it).query(lx, ly, r);
-      const extra = (x: number, y: number): Partial<Snap> => ({ drawingId: it.ref.id, local: [x, y] });
-      for (const pt of q.points) {
-        if (pt.kind === 'end' && !st.end) continue;
-        if (pt.kind === 'mid' && !st.mid) continue;
-        consider(viewer.drawings.toWorld(it, pt.x, pt.y), pt.kind, extra(pt.x, pt.y));
-      }
-      if (st.end) {
-        const segs = q.segs.slice(0, 120);
-        for (let i = 0; i < segs.length; i++) {
-          for (let j = i + 1; j < segs.length; j++) {
-            const x = segIntersect(segs[i], segs[j]);
-            if (x && Math.abs(x[0] - lx) <= r && Math.abs(x[1] - ly) <= r) consider(viewer.drawings.toWorld(it, x[0], x[1]), 'int', extra(x[0], x[1]));
-          }
-        }
-      }
-      dq.push({ it, segs: q.segs });
-    }
+  const s = resolveSnap({
+    px,
+    py,
+    project: (p) => vs.project(p),
+    points,
+    segs,
+    pt,
+    prev: opts.prev,
+    plane: vs.plane,
+    is3d: vs.is3d,
+    free: opts.only === 'drawing' ? undefined : () => vs.rayPlane(vs.ray(px, py)),
+  });
+  if (!s) return null;
+  let r = s.kind === 'near' || s.kind === 'ext' || s.kind === 'free' ? applyOrtho(vs.plane, s, opts.prev, vs.is3d) : s;
+  if (!vs.is3d && st.depth === 'plane') {
+    const { origin, normal } = vs.plane;
+    const proj = (p: V3) => addScaled(p, normal, -dot(sub(p, origin), normal));
+    r = { ...r, p: proj(r.p), guide: r.guide && [proj(r.guide[0]), proj(r.guide[1])] };
   }
-  if (best) return best;
-
-  if (st.line) {
-    let lineBest = null as Snap | null;
-    let ld = R_LINE;
-    const seg = (a: V3, b: V3, extra?: (t: number) => Partial<Snap>) => {
-      const pa = vs.project(a);
-      const pb = vs.project(b);
-      if (pa[2] > 1 || pb[2] > 1) return;
-      const dx = pb[0] - pa[0];
-      const dy = pb[1] - pa[1];
-      const l2 = dx * dx + dy * dy;
-      if (l2 < 1) return;
-      const t = Math.max(0, Math.min(1, ((px - pa[0]) * dx + (py - pa[1]) * dy) / l2));
-      const sx = pa[0] + dx * t;
-      const sy = pa[1] + dy * t;
-      const d = Math.hypot(px - sx, py - sy);
-      if (d < ld) {
-        ld = d;
-        lineBest = { p: lerp(a, b, t), kind: 'line', sx, sy, ...extra?.(t) };
-      }
-    };
-    if (useModel) {
-      if (ov) for (const l of ov.lines) seg(l.a, l.b);
-      for (const g of geoms.values()) {
-        if (!viewer.segmentInDepth(vs, g)) continue;
-        if (g.plate) for (let i = 0; i < g.plate.length; i++) seg(g.plate[i], g.plate[(i + 1) % g.plate.length]);
-        else seg(g.start, g.end);
-      }
-    }
-    for (const { it, segs } of dq) {
-      for (const s of segs) {
-        seg(viewer.drawings.toWorld(it, s[0], s[1]), viewer.drawings.toWorld(it, s[2], s[3]), (t) => ({
-          drawingId: it.ref.id,
-          local: [s[0] + (s[2] - s[0]) * t, s[1] + (s[3] - s[1]) * t],
-        }));
-      }
-    }
-    if (lineBest) return applyOrtho(vs.plane, lineBest, opts.prev, vs.is3d);
-  }
-
-  if (!st.free || opts.only === 'drawing') return null;
-  const p = vs.rayPlane(vs.ray(px, py));
-  if (!p) return null;
-  return applyOrtho(vs.plane, { p, kind: 'free', sx: px, sy: py }, opts.prev, vs.is3d);
+  return r;
 }
 
-function applyOrtho(plane: { right: V3; up: V3; normal: V3 }, s: Snap, prev: V3 | undefined, is3d: boolean): Snap {
+/** 線段是否有部分在視圖深度內（平面、立面視圖） */
+export function segInDepth(vs: ViewState, a: V3, b: V3): boolean {
+  for (const pl of vs.def.kind === '3d' ? vs.userClips : vs.allClip) {
+    const n: V3 = [pl.normal.x, pl.normal.y, pl.normal.z];
+    if (dot(n, a) + pl.constant < -1 && dot(n, b) + pl.constant < -1) return false;
+  }
+  return true;
+}
+
+function collectMembers(viewer: Viewer, vs: ViewState, px: number, py: number, pt: Record<SnapSwitch, boolean>, points: PtCand[], segs: SegCand[]) {
+  const hidden = ui.hidden.peek();
+  const geomNear: MemberGeom[] = [];
+  for (const g of viewer.members.geoms.values()) {
+    if (hidden.has(g.id) || !viewer.segmentInDepth(vs, g)) continue;
+    if (g.plate) {
+      const n = g.plate.length;
+      for (let i = 0; i < n; i++) {
+        const a = g.plate[i];
+        const b = g.plate[(i + 1) % n];
+        points.push({ p: a, kind: 'ref' }, { p: lerp(a, b, 0.5), kind: 'mid' });
+        segs.push({ a, b, ext: true });
+      }
+      continue;
+    }
+    const m = viewer.members.memberOf(g.id);
+    if (!m) continue;
+    const curved = isCurved(m);
+    for (const p of controlPoints(m)) if (!curved || p !== m.arc) points.push({ p, kind: 'ref' });
+    if (curved) {
+      const arc = arcFrom3(m.start, m.arc!, m.end);
+      if (arc) points.push({ p: arc.center, kind: 'cen' }, { p: arcPointAt(arc, arc.sweep / 2), kind: 'mid' });
+    }
+    const path = g.path;
+    for (let i = 1; i < path.length; i++) {
+      if (!curved) points.push({ p: lerp(path[i - 1], path[i], 0.5), kind: 'mid' });
+      segs.push({ a: path[i - 1], b: path[i], ext: !curved });
+    }
+    if (pt.geom && geomNear.length < 20) {
+      // 幾何點只算游標附近的構件
+      const a = vs.project(path[0]);
+      const b = vs.project(path[path.length - 1]);
+      const d = Math.min(Math.hypot(a[0] - px, a[1] - py), Math.hypot(b[0] - px, b[1] - py));
+      if (d < 80) geomNear.push(g);
+    }
+  }
+  for (const g of geomNear) {
+    const m = viewer.members.memberOf(g.id);
+    if (m) for (const p of geometryPoints(m)) points.push({ p, kind: 'geom' });
+  }
+}
+
+function collectConstructions(vs: ViewState, points: PtCand[], segs: SegCand[]) {
+  const hidden = ui.hidden.peek();
+  for (const c of store.p.constructions) {
+    if (hidden.has(c.id)) continue;
+    if (c.kind === 'point') {
+      if (vs.inDepth(c.a)) points.push({ p: c.a, kind: 'cpt' });
+      continue;
+    }
+    if (c.kind === 'line' && c.b) {
+      if (!segInDepth(vs, c.a, c.b)) continue;
+      points.push({ p: c.a, kind: 'end' }, { p: c.b, kind: 'end' }, { p: lerp(c.a, c.b, 0.5), kind: 'mid' });
+      segs.push({ a: c.a, b: c.b, ext: true });
+      continue;
+    }
+    if (c.kind === 'circle') {
+      if (!vs.inDepth(c.a)) continue;
+      points.push({ p: c.a, kind: 'cen' });
+      for (const q of circleQuadrants(c)) points.push({ p: q, kind: 'quad' });
+      for (const [a, b] of constructionSegments(c)) segs.push({ a, b, ext: false });
+    }
+  }
+}
+
+function collectDrawings(viewer: Viewer, vs: ViewState, px: number, py: number, pt: Record<SnapSwitch, boolean>, points: PtCand[], segs: SegCand[]) {
+  const ray = vs.ray(px, py);
+  const wpp = vs.worldPerPixel();
+  for (const it of viewer.drawings.snappable(vs)) {
+    const f = it.frame!;
+    const hit = vs.rayPlane(ray, { origin: f.origin, normal: f.normal, right: f.right, up: f.up });
+    if (!hit) continue;
+    const [lx, ly] = viewer.drawings.toLocal(it, hit);
+    const r = (R_POINT * wpp) / it.ref.scale;
+    const q = viewer.drawings.snapIndex(it).query(lx, ly, r);
+    const id = it.ref.id;
+    for (const p of q.points) {
+      const kind: SnapKind = p.kind === 'cen' ? 'cen' : p.kind === 'mid' ? 'mid' : 'end';
+      points.push({ p: viewer.drawings.toWorld(it, p.x, p.y), kind, drawingId: id, local: [p.x, p.y] });
+    }
+    if (pt.int) {
+      // 圖紙線在局部座標求交，比在世界座標快
+      const near = q.segs.slice(0, 120);
+      for (let i = 0; i < near.length; i++) {
+        for (let j = i + 1; j < near.length; j++) {
+          const x = segIntersect(near[i], near[j]);
+          if (x && Math.abs(x[0] - lx) <= r && Math.abs(x[1] - ly) <= r) points.push({ p: viewer.drawings.toWorld(it, x[0], x[1]), kind: 'int', drawingId: id, local: [x[0], x[1]] });
+        }
+      }
+    }
+    for (const s of q.segs) {
+      segs.push({ a: viewer.drawings.toWorld(it, s[0], s[1]), b: viewer.drawings.toWorld(it, s[2], s[3]), ext: false, drawingId: id, la: [s[0], s[1]], lb: [s[2], s[3]] });
+    }
+  }
+}
+
+function applyOrtho(plane: PlaneFrame, s: Snap, prev: V3 | undefined, is3d: boolean): Snap {
   if (!ui.ortho.peek() || !prev) return s;
   const d = sub(s.p, prev);
   const axes = [plane.right, plane.up];
@@ -183,7 +190,39 @@ function applyOrtho(plane: { right: V3; up: V3; normal: V3 }, s: Snap, prev: V3 
       bestAx = a;
     }
   }
-  return { ...s, p: addScaled(prev, bestAx, dot(d, bestAx)), drawingId: undefined, local: undefined };
+  return { ...s, p: addScaled(prev, bestAx, dot(d, bestAx)), drawingId: undefined, local: undefined, guide: undefined };
+}
+
+/** 游標附近最近的一條線（選線用：構件軸線、輔助線、軸線、圖紙線） */
+export function pickLine(viewer: Viewer, pane: Pane, px: number, py: number, tol = 10): { a: V3; b: V3; source: 'member' | 'construction' | 'grid' | 'drawing'; id?: string } | null {
+  const vs = pane.vs;
+  if (!vs) return null;
+  const hidden = ui.hidden.peek();
+  let best: { a: V3; b: V3; source: 'member' | 'construction' | 'grid' | 'drawing'; id?: string } | null = null;
+  let bd = tol;
+  const test = (a: V3, b: V3, source: 'member' | 'construction' | 'grid' | 'drawing', id?: string) => {
+    const pa = vs.project(a);
+    const pb = vs.project(b);
+    if (pa[2] > 1 || pb[2] > 1) return;
+    const dx = pb[0] - pa[0];
+    const dy = pb[1] - pa[1];
+    const l2 = dx * dx + dy * dy;
+    if (l2 < 1) return;
+    const t = Math.max(0, Math.min(1, ((px - pa[0]) * dx + (py - pa[1]) * dy) / l2));
+    const d = Math.hypot(px - (pa[0] + dx * t), py - (pa[1] + dy * t));
+    if (d < bd) {
+      bd = d;
+      best = { a, b, source, id };
+    }
+  };
+  for (const g of viewer.members.geoms.values()) {
+    if (hidden.has(g.id) || g.plate || !viewer.segmentInDepth(vs, g)) continue;
+    for (let i = 1; i < g.path.length; i++) test(g.path[i - 1], g.path[i], 'member', g.id);
+  }
+  if (ui.showConstructions.peek())
+    for (const c of store.p.constructions) if (c.kind === 'line' && c.b && !hidden.has(c.id) && segInDepth(vs, c.a, c.b)) test(c.a, c.b, 'construction', c.id);
+  for (const l of pane.overlay?.lines ?? []) test(l.a, l.b, 'grid');
+  return best;
 }
 
 /** 點所在樓層 id（z 與某樓層高程相同時） */

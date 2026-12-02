@@ -3,7 +3,9 @@ import type { ComponentChildren } from 'preact';
 import { DEFAULT_DENSITY, densityOf, findMaterial, materialGroups } from '../catalog/materials';
 import { parseProfile, unitWeight } from '../catalog/parse';
 import { store } from '../model/store';
-import { MEMBER_TYPE_LABEL, type Member, type MemberDefaults, type MemberType, type ToolKey } from '../model/types';
+import type { V3 } from '../geom/vec';
+import { arcFrom3 } from '../geom/lines';
+import { MEMBER_TYPE_LABEL, PATH_MEMBER_TYPES, TOOL_LABEL, type Member, type MemberDefaults, type MemberType, type ToolKey } from '../model/types';
 import { computeMember } from '../quantity/compute';
 import { summarize } from '../quantity/summary';
 import { CLASS_COLORS } from '../view3d/colors';
@@ -250,6 +252,7 @@ function defaultsForm(d: MemberDefaults): Form {
   f.bottomOffset = String(d.bottomOffset ?? 0);
   f.topLevelId = d.topLevelId ?? '';
   f.topOffset = String(d.topOffset ?? 0);
+  f.memberType = d.memberType ?? '';
   return f;
 }
 
@@ -268,6 +271,7 @@ function ToolDefaults(props: { type: ToolKey }) {
       if (!Number.isFinite(Number(v))) return;
       nd = { ...cur, [k]: Number(v) || 0 };
     } else if (k === 'bottomLevelId' || k === 'topLevelId') nd = { ...cur, [k]: v };
+    else if (k === 'memberType') nd = { ...cur, memberType: v as MemberType };
     else if (NUM_KEYS.has(k) && (v.trim() === '' || !Number.isFinite(Number(v)))) return;
     else if (k === 'profile') {
       const r = parseProfile(v);
@@ -281,11 +285,18 @@ function ToolDefaults(props: { type: ToolKey }) {
     <div class="props">
       <PropTabs />
       <h3>
-        {MEMBER_TYPE_LABEL[props.type]}的預設屬性
+        {TOOL_LABEL[props.type]}的預設屬性
       </h3>
-      <div class="hint">之後新建的{MEMBER_TYPE_LABEL[props.type]}使用這些設定（相當於 Tekla 屬性對話框）。</div>
+      <div class="hint">之後新建的{TOOL_LABEL[props.type]}使用這些設定（相當於 Tekla 屬性對話框）。</div>
       {propTab.value === 'part' ? (
-        <PartFields f={f} set={set} dirty={new Set()} plate={props.type === 'plate'} linear={props.type !== 'plate'} />
+        <>
+          {(props.type === 'polybeam' || props.type === 'curvedbeam') && (
+            <Row label="構件類型">
+              <Sel k="memberType" f={f} set={set} opts={PATH_MEMBER_TYPES.map((t) => [t, MEMBER_TYPE_LABEL[t]] as const)} />
+            </Row>
+          )}
+          <PartFields f={f} set={set} dirty={new Set()} plate={props.type === 'plate'} linear={props.type !== 'plate'} />
+        </>
       ) : (
         <>
           <PositionFields f={f} set={set} dirty={new Set()} plate={props.type === 'plate'} linear={props.type !== 'plate'} />
@@ -321,7 +332,9 @@ function ToolTips(props: { type: ToolKey }) {
       <div class="hint" style={{ lineHeight: 1.7 }}>
         {props.type === 'column' && '在平面視圖點軸線交點放柱；可連續點選。'}
         {props.type === 'plate' && '依序點選角點，點回第一點、按 Enter 或右鍵完成。'}
-        {props.type !== 'column' && props.type !== 'plate' && '點起點、終點建立構件；選起點後可直接輸入長度（如 6000）或相對座標（@6000,0,0）再按 Enter。'}
+        {props.type === 'polybeam' && '依序點選折點，按 Enter、右鍵或雙擊完成；每點都可輸入長度或 @dx,dy,dz。'}
+        {props.type === 'curvedbeam' && '點起點、終點，再點弧上一點（或輸入半徑後按 Enter）。'}
+        {['girder', 'beam', 'brace', 'purlin'].includes(props.type) && '點起點、終點建立構件；選起點後可直接輸入長度（如 6000）或相對座標（@6000,0,0）再按 Enter。'}
         <br />O 切換正交；Esc 中斷。
       </div>
     </>
@@ -450,6 +463,7 @@ function Selection(props: { ids: ReadonlySet<string> }) {
       )}
         </>
       )}
+      {propTab.value === 'pos' && single && <PathInfo m={single} />}
       <div class="actions">
         <button class="primary" disabled={!dirty.size} onClick={apply}>
           修改
@@ -604,6 +618,8 @@ export function PropertyWindow() {
   if (!open) return null;
   const r = propRect();
   const tool = isMemberTool(t) ? t : null;
+  // 選取同時含構件與輔助物件時，屬性視窗只編輯構件
+  const memberSel = useMemo(() => new Set(store.p.members.filter((m) => sel.has(m.id)).map((m) => m.id)), [sel, store.project.value]);
   const title = tool ? '工具預設屬性' : '構件屬性';
   const startDrag = (e: PointerEvent) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
@@ -642,8 +658,10 @@ export function PropertyWindow() {
       <div class="prop-win-b">
         {tool ? (
           <ToolDefaults type={tool} />
+        ) : memberSel.size ? (
+          <Selection ids={memberSel} />
         ) : sel.size ? (
-          <Selection ids={sel} />
+          <ConstructionProps ids={sel} />
         ) : (
           <div class="props">
             <div class="hint" style={{ lineHeight: 1.8 }}>
@@ -658,4 +676,113 @@ export function PropertyWindow() {
       </div>
     </div>
   );
+}
+
+/** 輔助物件屬性：單一物件可改座標與半徑 */
+function ConstructionProps(props: { ids: ReadonlySet<string> }) {
+  const p = store.project.value;
+  const cs = p.constructions.filter((c) => props.ids.has(c.id));
+  const one = cs.length === 1 ? cs[0] : null;
+  const [f, setF] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!one) return setF({});
+    const o: Record<string, string> = {};
+    ['x', 'y', 'z'].forEach((k, i) => {
+      o[`a.${k}`] = String(one.a[i]);
+      if (one.b) o[`b.${k}`] = String(one.b[i]);
+    });
+    if (one.radius) o.radius = String(one.radius);
+    setF(o);
+  }, [one]);
+  const KIND = { point: '輔助點', line: '輔助線', circle: '輔助圓' } as const;
+  const apply = () => {
+    if (!one) return;
+    const num = (k: string) => Number(f[k]);
+    if (Object.values(f).some((v) => !Number.isFinite(Number(v)))) {
+      alert('數值錯誤');
+      return;
+    }
+    const n = { ...one, a: [num('a.x'), num('a.y'), num('a.z')] as V3 };
+    if (one.b) n.b = [num('b.x'), num('b.y'), num('b.z')] as V3;
+    if (one.radius) {
+      if (!(num('radius') > 0)) return alert('半徑須大於 0');
+      n.radius = num('radius');
+    }
+    store.replace('constructions', [n], `修改${KIND[one.kind]}`);
+  };
+  const fld = (k: string) => <input class="num" value={f[k] ?? ''} onInput={(e) => setF({ ...f, [k]: (e.target as HTMLInputElement).value })} />;
+  return (
+    <div class="props">
+      <h3>{one ? KIND[one.kind] : `已選 ${cs.length} 個輔助物件`}</h3>
+      {one && (
+        <>
+          <h4>{one.kind === 'circle' ? '圓心與半徑' : '座標（mm）'}</h4>
+          <Row label={one.kind === 'line' ? '起點' : one.kind === 'circle' ? '圓心' : '位置'}>
+            <div class="ftrip">
+              {fld('a.x')}
+              {fld('a.y')}
+              {fld('a.z')}
+            </div>
+          </Row>
+          {one.b && (
+            <Row label="終點">
+              <div class="ftrip">
+                {fld('b.x')}
+                {fld('b.y')}
+                {fld('b.z')}
+              </div>
+            </Row>
+          )}
+          {one.radius !== undefined && <Row label="半徑">{fld('radius')}</Row>}
+          {one.b && <div class="hint">長度 {fmtNum(Math.hypot(one.b[0] - one.a[0], one.b[1] - one.a[1], one.b[2] - one.a[2]), 1)} mm</div>}
+        </>
+      )}
+      <div class="actions">
+        {one && (
+          <button class="primary" onClick={apply}>
+            修改
+          </button>
+        )}
+        <span style={{ flex: 1 }} />
+        <button class="danger" onClick={() => store.remove('constructions', cs.map((c) => c.id), `刪除 ${cs.length} 個輔助物件`)}>
+          刪除
+        </button>
+      </div>
+      <div class="hint" style={{ marginTop: 8 }}>
+        輔助物件不列入算量，只用來定位與鎖點。可用移動、複製、鏡射、旋轉一起編輯。
+      </div>
+    </div>
+  );
+}
+
+/** 折梁、曲梁的形狀資訊（位置頁） */
+function PathInfo(props: { m: Member }) {
+  const m = props.m;
+  if (m.path?.length) {
+    return (
+      <>
+        <h4>折梁</h4>
+        <div class="hint" style={{ lineHeight: 1.7 }}>
+          {m.path.length + 1} 段、{m.path.length} 個折點：
+          {m.path.map((p) => `(${p.map((v) => Math.round(v)).join(', ')})`).join('、')}
+          <br />
+          折點請選取後拖曳把手調整。端部偏移只採用 Dx（起點正值縮短、終點正值加長）。
+        </div>
+      </>
+    );
+  }
+  if (m.arc) {
+    const a = arcFrom3(m.start, m.arc, m.end);
+    return (
+      <>
+        <h4>曲梁</h4>
+        <div class="hint" style={{ lineHeight: 1.7 }}>
+          {a ? `半徑 ${fmtNum(a.radius, 1)} mm、圓心角 ${fmtNum((a.sweep * 180) / Math.PI, 2)}°、弧長 ${fmtNum(a.radius * a.sweep, 1)} mm` : '三點共線'}
+          <br />
+          弧上點 ({m.arc.map((v) => Math.round(v)).join(', ')})，可拖曳把手調整。端部偏移只採用 Dx。
+        </div>
+      </>
+    );
+  }
+  return null;
 }

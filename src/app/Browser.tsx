@@ -38,6 +38,7 @@ export function Browser() {
   const views3d = sv.filter((v) => v.kind === '3d');
   const plans = sv.filter((v) => v.kind === 'plan');
   const elevs = sv.filter((v) => v.kind === 'elevation');
+  const customs = sv.filter((v) => v.kind === 'custom');
   const byLevel = new Map<string, Map<string, string[]>>();
   for (const m of p.members) {
     const k = m.levelId ?? '';
@@ -102,6 +103,35 @@ export function Browser() {
           <div class="empty">可把 DWG、DXF、PDF 拖進視窗匯入</div>
         )}
       </Section>
+      <Section
+        title={`輔助物件（${p.constructions.length}）`}
+        open={false}
+        extra={
+          <button title="顯示或隱藏輔助物件" onClick={() => (ui.showConstructions.value = !ui.showConstructions.value)}>
+            {ui.showConstructions.value ? '隱藏' : '顯示'}
+          </button>
+        }
+      >
+        {p.constructions.length ? (
+          <>
+            {(['point', 'line', 'circle'] as const).map((k) => {
+              const ids = p.constructions.filter((c) => c.kind === k).map((c) => c.id);
+              if (!ids.length) return null;
+              return (
+                <div key={k} class={`tree-item${ids.every((id) => sel.has(id)) ? ' on' : ''}`} onClick={(e) => selectIds(ids, e)} title="點一下選取">
+                  {k === 'point' ? '輔助點' : k === 'line' ? '輔助線' : '輔助圓'}
+                  <span class="meta">{ids.length}</span>
+                </div>
+              );
+            })}
+            <div class="tree-item" onClick={() => store.remove('constructions', p.constructions.map((c) => c.id), `刪除全部輔助物件（${p.constructions.length}）`)}>
+              全部刪除
+            </div>
+          </>
+        ) : (
+          <div class="empty">尚無輔助物件。用「繪製」頁的輔助線、輔助圓、輔助點建立。</div>
+        )}
+      </Section>
       <Section title="視圖">
         <>
           {views3d.map(viewItem)}
@@ -109,6 +139,22 @@ export function Browser() {
           {plans.map(viewItem)}
           {elevs.length > 0 && <div class="empty">立面</div>}
           {elevs.map(viewItem)}
+          {customs.length > 0 && <div class="empty">自訂</div>}
+          {customs.map((v) => (
+            <div key={v.id} class={`tree-item${shown.has(v.id) ? ' on' : ''}`} onClick={() => showView(v)} title="在目前窗格開啟">
+              {v.name}
+              <button
+                class="tree-x"
+                title="刪除這個自訂視圖"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  store.remove('views', [v.id], `刪除視圖 ${v.name}`);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          ))}
         </>
       </Section>
       <Section title={`構件（${p.members.length}）`}>

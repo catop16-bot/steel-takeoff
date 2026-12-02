@@ -854,13 +854,126 @@ button.danger {
   margin: -8px 0 0 -8px;
 }
 
-.snap-line {
+.snap-near {
   transform-origin: center;
   border: 2px solid #c25bc9;
   rotate: 45deg;
   width: 11px;
   height: 11px;
   margin: -5.5px 0 0 -5.5px;
+}
+
+/* 參考點（構件把手）：實心黃方塊 */
+.snap-ref {
+  border: 2px solid #b88600;
+  background: #ffd84d;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+}
+
+/* 幾何點：小實心橘方塊 */
+.snap-geom {
+  border: 1.5px solid #c85d00;
+  background: #ff9a3c;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+}
+
+/* 輔助點：洋紅圓＋十字 */
+.snap-cpt {
+  border: 2px solid #c2185b;
+  border-radius: 50%;
+}
+
+.snap-cpt::before,
+.snap-cpt::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 8px;
+  height: 2px;
+  margin: -1px 0 0 -4px;
+  background: #c2185b;
+}
+
+.snap-cpt::after {
+  transform: rotate(90deg);
+}
+
+/* 四分點：菱形 */
+.snap-quad {
+  transform-origin: center;
+  border: 2px solid #e8a100;
+  rotate: 45deg;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+}
+
+/* 垂足：⊥ */
+.snap-perp::before,
+.snap-perp::after {
+  content: '';
+  position: absolute;
+  background: #e8a100;
+}
+
+.snap-perp::before {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+}
+
+.snap-perp::after {
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2.5px;
+  margin-left: -1.25px;
+}
+
+/* 延伸線：小 × */
+.snap-ext::before,
+.snap-ext::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 2px;
+  margin: -1px 0 0 -6px;
+  background: #c25bc9;
+  transform: rotate(45deg);
+}
+
+.snap-ext::after {
+  transform: rotate(-45deg);
+}
+
+/* 鎖點名稱提示（標記右下） */
+.snap-tip {
+  position: absolute;
+  left: 16px;
+  top: 14px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid #d6dce3;
+  color: #2b3a4a;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  rotate: 0deg;
+}
+
+.snap-near .snap-tip,
+.snap-quad .snap-tip {
+  rotate: -45deg;
+  transform-origin: left top;
 }
 
 .snap-free::before,
@@ -1045,9 +1158,11 @@ button.danger {
 .status {
   display: flex;
   align-items: center;
-  gap: 10px;
-  height: 28px;
-  padding: 0 10px;
+  /* 視窗窄時鎖點列換到第二行，提示文字保留寬度 */
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  min-height: 28px;
+  padding: 2px 10px;
   background: var(--panel);
   border-top: 1px solid var(--line);
   font-size: 12px;
@@ -1056,7 +1171,8 @@ button.danger {
 }
 
 .status .prompt {
-  flex: 1;
+  flex: 1 1 280px;
+  min-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   color: #24415f;
@@ -1523,4 +1639,117 @@ button.danger {
 /* 左側欄的數量統計 */
 .props.overview {
   padding: 2px 12px 6px;
+}
+
+/* ---------- 鎖點列與選單 ---------- */
+.snapbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.snap-group {
+  display: flex;
+  gap: 1px;
+}
+
+.snapbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  opacity: 0.35;
+}
+
+.snapbtn.on {
+  opacity: 1;
+  background: var(--accent-soft);
+  border-color: #c4d9f3;
+}
+
+.snapbtn:hover {
+  opacity: 1;
+  border-color: var(--line);
+}
+
+.chip.once {
+  background: #fff4d6;
+  border-color: #e8c06a;
+  color: #8a5a00;
+}
+
+.snap-menu {
+  position: fixed;
+  z-index: 300;
+  max-height: 80vh;
+  overflow: auto;
+  min-width: 0;
+}
+
+.snap-menu-h {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 6px 8px 2px;
+}
+
+.snap-menu-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 6px;
+  padding: 2px 8px;
+}
+
+.snap-menu-grid label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.snap-menu-row {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.snap-menu-row button {
+  flex: 1;
+  border: 1px solid var(--line) !important;
+  justify-content: center !important;
+  padding: 3px 6px !important;
+}
+
+.snap-menu .snap-once-item {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+}
+
+/* 自訂視圖的刪除鈕 */
+.tree-item .tree-x {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1;
+  visibility: hidden;
+}
+
+.tree-item:hover .tree-x {
+  visibility: visible;
+}
+
+.tree-item .tree-x:hover {
+  color: var(--danger);
 }

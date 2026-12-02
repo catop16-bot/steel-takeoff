@@ -9,6 +9,11 @@ import { Icon } from './Icons';
 import { ui, toast, type ToolId } from './ui';
 import { installApp, pwa } from './pwa';
 import { applyPreset, toggleMaximize } from './panes';
+import { deleteSelection, selectAllVisible } from '../model/selection';
+import { snapSettings, toggleObject } from './snapSettings';
+import { combineSelection } from '../tools/modifyTools';
+import { clearClips, memberView, resetWorkPlane } from '../tools/viewTools';
+import { hideSelected, showAll, showOnlySelected } from './visibility';
 import { chrome, LIMITS, patchChrome, resetChrome, saveChrome, toggleRibbon } from './chrome';
 import { closeProps, openProps, openToolProps, propOpen } from './propWindow';
 import { exportCsv, exportExcel, openPrint, runNumbering } from '../report/actions';
@@ -16,7 +21,7 @@ import { newProjectFlow, openFileFlow, saveFileFlow, loadSampleFlow } from './pr
 import { importDrawingFlow } from './drawingFlows';
 import { openMembersRecog, openScheduleTable, recog, recognizeGridFlow, recognizeLevelsFlow, startScheduleBox } from './recognizeFlows';
 
-type Tab = 'steel' | 'drawing' | 'recog' | 'edit' | 'view' | 'report';
+type Tab = 'steel' | 'draw' | 'drawing' | 'recog' | 'edit' | 'view' | 'report';
 
 function Btn(props: { icon: string; label: string; on?: boolean; disabled?: boolean; title?: string; onClick: () => void; onDblClick?: () => void }) {
   const I = Icon[props.icon];
@@ -120,6 +125,7 @@ export function Ribbon() {
         {(
           [
             ['steel', '鋼構'],
+            ['draw', '繪製'],
             ['drawing', '圖紙'],
             ['recog', '辨識'],
             ['edit', '編輯'],
@@ -200,6 +206,8 @@ export function Ribbon() {
                   ['beam', '小梁'],
                   ['brace', '斜撐'],
                   ['purlin', '桁條'],
+                  ['polybeam', '折梁'],
+                  ['curvedbeam', '曲梁'],
                   ['plate', '多邊形板'],
                 ] as [ToolKey, string][]
               ).map(([k, label]) => (
@@ -212,7 +220,39 @@ export function Ribbon() {
             </Group>
             <Group title="選取">
               <Btn icon="select" label="選取" on={t === 'select'} onClick={() => tool('select')} />
-              <Btn icon="del" label="刪除" disabled={!sel} onClick={() => store.remove('members', store.selection.peek(), `刪除 ${sel} 支構件`)} />
+              <Btn icon="del" label="刪除" disabled={!sel} onClick={() => deleteSelection()} />
+            </Group>
+          </>
+        )}
+        {tab.value === 'draw' && (
+          <>
+            <Group title="輔助線">
+              <Btn icon="cline" label="兩點" title="兩點輔助線" on={t === 'cline'} onClick={() => tool('cline')} />
+              <Btn icon="cparallel" label="平行" title="平行輔助線：選線後點通過點，或輸入距離再點一側" on={t === 'cparallel'} onClick={() => tool('cparallel')} />
+              <Btn icon="cperp" label="垂直" title="垂直輔助線：選線後點通過點" on={t === 'cperp'} onClick={() => tool('cperp')} />
+            </Group>
+            <Group title="輔助圓">
+              <Btn icon="ccircle" label="圓心半徑" title="選圓心，再點圓上一點或輸入半徑" on={t === 'ccircle'} onClick={() => tool('ccircle')} />
+              <Btn icon="ccircle3" label="三點" title="三點定圓" on={t === 'ccircle3'} onClick={() => tool('ccircle3')} />
+            </Group>
+            <Group title="輔助點">
+              <Btn icon="cpoint" label="加點" title="在鎖到的位置加輔助點（可輸入座標）" on={t === 'cpoint'} onClick={() => tool('cpoint')} />
+              <Btn icon="cdivide" label="等分點" title="選線後輸入份數" on={t === 'cdivide'} onClick={() => tool('cdivide')} />
+              <Btn icon="calong" label="沿線距離" title="點選線靠近起算端，輸入間距" on={t === 'calong'} onClick={() => tool('calong')} />
+              <Btn icon="cint" label="兩線交點" title="選兩條線，在交點加點（含延長線）" on={t === 'cint'} onClick={() => tool('cint')} />
+              <Btn icon="cext" label="延伸點" title="點選線靠近要延伸的那端，輸入距離" on={t === 'cext'} onClick={() => tool('cext')} />
+              <Btn icon="cproj" label="投影點" title="選點，再選線，在垂足加點" on={t === 'cproj'} onClick={() => tool('cproj')} />
+            </Group>
+            <Group title="管理">
+              <Btn icon="ceye" label={ui.showConstructions.value ? '隱藏輔助' : '顯示輔助'} on={!ui.showConstructions.value} title="顯示或隱藏所有輔助物件" onClick={() => (ui.showConstructions.value = !ui.showConstructions.value)} />
+              <div class="rcol">
+                <Small label="選取全部輔助" disabled={!p.constructions.length} onClick={() => store.select(p.constructions.map((c) => c.id))} />
+                <Small
+                  label={`刪除全部輔助（${p.constructions.length}）`}
+                  disabled={!p.constructions.length}
+                  onClick={() => store.remove('constructions', p.constructions.map((c) => c.id), `刪除全部輔助物件（${p.constructions.length}）`)}
+                />
+              </div>
             </Group>
           </>
         )}
@@ -236,9 +276,9 @@ export function Ribbon() {
                   onClick={() => store.replaceSilent('drawings', store.p.drawings.map((d) => ({ ...d, visible: false })))}
                 />
                 <Small
-                  label={`圖紙鎖點：${ui.snaps.value.drawing ? '開' : '關'}`}
-                  on={ui.snaps.value.drawing}
-                  onClick={() => (ui.snaps.value = { ...ui.snaps.value, drawing: !ui.snaps.value.drawing })}
+                  label={`圖紙鎖點：${snapSettings.value.obj.drawing ? '開' : '關'}`}
+                  on={snapSettings.value.obj.drawing}
+                  onClick={() => toggleObject('drawing')}
                 />
               </div>
             </Group>
@@ -275,7 +315,7 @@ export function Ribbon() {
             <Group title="選取">
               <Btn icon="select" label="選取" on={t === 'select'} onClick={() => tool('select')} />
               <div class="rcol">
-                <Small label="全選 ⌘A" onClick={() => store.select(store.p.members.map((m) => m.id))} />
+                <Small label="全選 ⌘A" onClick={selectAllVisible} />
                 <Small label="取消選取 Esc" disabled={!sel} onClick={() => store.select([])} />
                 <Small
                   label="選同斷面"
@@ -296,16 +336,19 @@ export function Ribbon() {
             </Group>
             <Group title="修改">
               <Btn icon="split" label="分割" on={t === 'split'} onClick={() => tool('split')} />
-              <Btn icon="del" label="刪除" disabled={!sel} onClick={() => store.remove('members', store.selection.peek(), `刪除 ${sel} 支構件`)} />
+              <Btn icon="extend" label="延伸／修剪" title="先選邊界線，再點要延伸或修剪的構件（點在要保留的一側）" on={t === 'extend'} onClick={() => tool('extend')} />
+              <Btn icon="fitend" label="切齊端部" title="選取構件後，在視圖點兩點定切線，構件較近的一端切齊" on={t === 'fitend'} disabled={!sel} onClick={() => tool('fitend')} />
+              <Btn icon="combine" label="合併" title="把端點相連、同斷面同材質的構件合併為一支（不共線時成為折梁）" disabled={sel < 2} onClick={combineSelection} />
+              <Btn icon="del" label="刪除" disabled={!sel} onClick={() => deleteSelection()} />
               <Btn icon="undo" label="復原" disabled={!store.canUndo.value} onClick={() => store.undo()} />
               <Btn icon="redo" label="重做" disabled={!store.canRedo.value} onClick={() => store.redo()} />
             </Group>
             <Group title="可選取">
               <div class="rcol" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 0 }}>
-                {MEMBER_TYPES.map((mt) => (
+                {[...MEMBER_TYPES, 'construction' as const].map((mt) => (
                   <Small
                     key={mt}
-                    label={MEMBER_TYPE_LABEL[mt]}
+                    label={mt === 'construction' ? '輔助' : MEMBER_TYPE_LABEL[mt]}
                     on={ui.selectable.value.has(mt)}
                     title="選取篩選：只能選到勾選的類型"
                     onClick={() => {
@@ -346,6 +389,25 @@ export function Ribbon() {
               <Btn icon="solid" label="實體" on={mode === 'solid'} onClick={() => (ui.displayMode.value = 'solid')} />
               <Btn icon="wire" label="線框" on={mode === 'wire'} onClick={() => (ui.displayMode.value = 'wire')} />
               <Btn icon="line" label="中心線" on={mode === 'line'} onClick={() => (ui.displayMode.value = 'line')} />
+            </Group>
+            <Group title="剖切與顯示">
+              <Btn icon="clip" label="剖切面" title="在 3D 視圖點構件的面建立剖切面（Shift+X）；拖曳符號移動；點符號選取後按 Delete 刪除" on={t === 'clip'} onClick={() => tool('clip')} />
+              <div class="rcol">
+                <Small label="清除剖切面" title="刪除目前視圖的所有剖切面" onClick={clearClips} />
+                <Small label="隱藏選取（H）" disabled={!sel} onClick={hideSelected} />
+                <Small label="只顯示選取（⇧H）" disabled={!sel} onClick={showOnlySelected} />
+                <Small label={`全部顯示（⌥H）${ui.hidden.value.size ? `・${ui.hidden.value.size}` : ''}`} disabled={!ui.hidden.value.size} onClick={showAll} />
+              </div>
+            </Group>
+            <Group title="自訂視圖">
+              <Btn icon="viewplane" label="三點視圖" title="點原點、X 方向、平面上一點，建立任意平面的視圖" on={t === 'viewplane'} onClick={() => tool('viewplane')} />
+              <div class="rcol">
+                <Small label="構件正視" disabled={sel !== 1} title="選取一支構件，建立看腹板面的視圖" onClick={() => memberView('front')} />
+                <Small label="構件上視" disabled={sel !== 1} title="選取一支構件，建立看翼板面的視圖" onClick={() => memberView('top')} />
+                <Small label="構件端視" disabled={sel !== 1} title="選取一支構件，建立沿軸向看的視圖" onClick={() => memberView('end')} />
+              </div>
+              <Btn icon="workplane" label="工作平面" title="3D 視圖：點三點設定工作平面，任意點與數值輸入落在這個平面" on={t === 'workplane'} onClick={() => tool('workplane')} />
+              <Small label="重設工作平面" onClick={resetWorkPlane} />
             </Group>
             <Group title="視圖">
               <Btn icon="fit" label="全部縮放" title="全部縮放 (F)" onClick={() => app.viewer?.fitAll()} />

@@ -7,6 +7,150 @@ const S = (props: { children: JSX.Element | JSX.Element[] }) => (
 );
 
 export const Icon: Record<string, () => JSX.Element> = {
+  clip: () => (
+    <S>
+      <path d="M4 18l6-12h10l-6 12z" />
+      <path d="M8 4v16M8 4l-3 3M8 4l3 3" opacity="0.55" />
+    </S>
+  ),
+  viewplane: () => (
+    <S>
+      <path d="M3 17l5-10h13l-5 10z" />
+      <circle cx="8" cy="7" r="1.5" fill="currentColor" />
+      <circle cx="21" cy="7" r="1.5" fill="currentColor" />
+      <circle cx="3" cy="17" r="1.5" fill="currentColor" />
+    </S>
+  ),
+  workplane: () => (
+    <S>
+      <path d="M3 16l6-8h12l-6 8z" stroke-dasharray="2.5 2" />
+      <path d="M9 12h7" stroke="#e53935" />
+      <path d="M9 12V4" stroke="#43a047" />
+    </S>
+  ),
+  extend: () => (
+    <S>
+      <path d="M20 3v18" stroke-width="2" />
+      <path d="M3 12h10" />
+      <path d="M13 12h6" stroke-dasharray="2 2" />
+      <path d="M15 9l3 3-3 3" />
+    </S>
+  ),
+  fitend: () => (
+    <S>
+      <path d="M14 3l-4 18" stroke-dasharray="3 2" />
+      <path d="M3 8h9M3 16h7" />
+      <path d="M3 8v8" />
+    </S>
+  ),
+  combine: () => (
+    <S>
+      <path d="M3 12h7M14 12h7" />
+      <path d="M10 9l3 3-3 3M14 9l-3 3 3 3" opacity="0.6" />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" />
+    </S>
+  ),
+  polybeam: () => (
+    <S>
+      <path d="M3 17l7-9h11" />
+      <path d="M3 20l7-9h11" opacity="0.45" />
+      <circle cx="10" cy="8" r="1.5" fill="currentColor" />
+    </S>
+  ),
+  curvedbeam: () => (
+    <S>
+      <path d="M3 18C6 7 18 7 21 18" />
+      <path d="M3 21C6 10 18 10 21 21" opacity="0.45" />
+    </S>
+  ),
+  cpoint: () => (
+    <S>
+      <circle cx="12" cy="12" r="3" fill="currentColor" fill-opacity="0.2" />
+      <path d="M12 4v4M12 16v4M4 12h4M16 12h4" />
+    </S>
+  ),
+  cline: () => (
+    <S>
+      <path d="M4 18L20 6" stroke-dasharray="3 2" />
+      <circle cx="4" cy="18" r="1.6" fill="currentColor" />
+      <circle cx="20" cy="6" r="1.6" fill="currentColor" />
+    </S>
+  ),
+  cparallel: () => (
+    <S>
+      <path d="M3 16L17 4" />
+      <path d="M7 20L21 8" stroke-dasharray="3 2" />
+    </S>
+  ),
+  cperp: () => (
+    <S>
+      <path d="M3 19h18" />
+      <path d="M12 19V4" stroke-dasharray="3 2" />
+      <path d="M12 15h4v4" />
+    </S>
+  ),
+  ccircle: () => (
+    <S>
+      <circle cx="12" cy="12" r="8" stroke-dasharray="3 2" />
+      <path d="M12 12l6-5" />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" />
+    </S>
+  ),
+  ccircle3: () => (
+    <S>
+      <circle cx="12" cy="12" r="8" stroke-dasharray="3 2" />
+      <circle cx="4.5" cy="10" r="1.6" fill="currentColor" />
+      <circle cx="17" cy="5.8" r="1.6" fill="currentColor" />
+      <circle cx="15" cy="19.4" r="1.6" fill="currentColor" />
+    </S>
+  ),
+  cdivide: () => (
+    <S>
+      <path d="M3 12h18" />
+      <path d="M8 9v6M12 9v6M16 9v6" />
+    </S>
+  ),
+  calong: () => (
+    <S>
+      <path d="M3 14h18" />
+      <circle cx="3" cy="14" r="1.6" fill="currentColor" />
+      <path d="M9 11v6M15 11v6" />
+      <path d="M3 7h6M6 5l3 2-3 2" />
+    </S>
+  ),
+  cint: () => (
+    <S>
+      <path d="M4 18L20 6M4 6l16 12" />
+      <circle cx="12" cy="12" r="2.2" fill="currentColor" fill-opacity="0.25" />
+    </S>
+  ),
+  cext: () => (
+    <S>
+      <path d="M3 17L12 10" />
+      <path d="M12 10l7-5.5" stroke-dasharray="2.5 2" />
+      <circle cx="19" cy="4.5" r="1.6" fill="currentColor" />
+    </S>
+  ),
+  cproj: () => (
+    <S>
+      <path d="M3 19h18" />
+      <circle cx="12" cy="6" r="1.6" fill="currentColor" />
+      <path d="M12 8v9" stroke-dasharray="2.5 2" />
+      <circle cx="12" cy="19" r="1.6" fill="currentColor" />
+    </S>
+  ),
+  ceye: () => (
+    <S>
+      <path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z" />
+      <circle cx="12" cy="12" r="2.6" />
+    </S>
+  ),
+  cclear: () => (
+    <S>
+      <path d="M4 18L20 6" stroke-dasharray="3 2" />
+      <path d="M14 14l6 6M20 14l-6 6" />
+    </S>
+  ),
   select: () => (
     <S>
       <path d="M5 3l12 7-5 1.5L9.5 17z" fill="currentColor" fill-opacity="0.15" />

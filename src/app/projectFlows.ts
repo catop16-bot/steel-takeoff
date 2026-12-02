@@ -5,12 +5,13 @@ import { sampleProject } from '../model/sample';
 import { store } from '../model/store';
 import type { Project } from '../model/types';
 import { initLayout } from './panes';
-import { toast } from './ui';
+import { toast, ui } from './ui';
 
 /** 載入專案並設定預設窗格（左：3D、右：第一個平面） */
 export function openProject(p: Project) {
   if (!p.views.length) p.views = syncViews(p);
   initLayout(p);
+  ui.hidden.value = new Set();
   store.load(p);
   void saveLocal(p);
 }

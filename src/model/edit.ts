@@ -1,5 +1,6 @@
 import { gridToWorld, worldToGrid } from '../geom/grid';
 import { add, closestT, cross, dist, dot, lerp, norm, round3, scale, sub, type V3 } from '../geom/vec';
+import { arcFrom3, arcPointAt } from '../geom/lines';
 import { uid } from './defaults';
 import type { Grid, Member } from './types';
 
@@ -12,6 +13,8 @@ export function transformMember(m: Member, fn: PointFn, opts: { copy?: boolean; 
     start: round3(fn(m.start)),
     end: round3(fn(m.end)),
     points: m.points?.map((p) => round3(fn(p))),
+    path: m.path?.map((p) => round3(fn(p))),
+    arc: m.arc && round3(fn(m.arc)),
   };
   if (opts.mirror) {
     n.pos = { ...m.pos, plane: m.pos.plane === 'left' ? 'right' : m.pos.plane === 'right' ? 'left' : 'middle', planeOffset: -m.pos.planeOffset };
@@ -54,9 +57,11 @@ export function rotateFn(c: V3, axis: V3, deg: number): PointFn {
   };
 }
 
-/** 在 p（投影到軸線）處把構件分成兩支 */
+/** 在 p（投影到軸線）處把構件分成兩支；折梁在最近的那段上切，曲梁沿弧切 */
 export function splitMember(m: Member, p: V3): [Member, Member] | null {
   if (m.points?.length) return null;
+  if (m.arc) return splitArc(m, p);
+  if (m.path?.length) return splitPoly(m, p);
   const t = closestT(p, m.start, m.end);
   const L = dist(m.start, m.end);
   if (t * L < 10 || (1 - t) * L < 10) return null;
@@ -80,12 +85,9 @@ export interface DupGroup {
 export function findDuplicates(members: Member[], tol = 5): DupGroup[] {
   const lin = members.filter((m) => !m.points?.length);
   const groups: DupGroup[] = [];
-  const key = (p: V3) => p.map((v) => Math.round(v / tol)).join(',');
   const byEnds = new Map<string, Member[]>();
   for (const m of lin) {
-    const a = key(m.start);
-    const b = key(m.end);
-    const k = `${m.type}|${m.profile}|${a < b ? a + '|' + b : b + '|' + a}`;
+    const k = `${m.type}|${m.profile}|${pathKey(m, tol)}`;
     let arr = byEnds.get(k);
     if (!arr) byEnds.set(k, (arr = []));
     arr.push(m);
@@ -96,8 +98,8 @@ export function findDuplicates(members: Member[], tol = 5): DupGroup[] {
     groups.push({ kind: 'same', ids: arr.map((m) => m.id), desc: `${arr.length} 支 ${arr[0].profile} 完全重疊` });
     for (const m of arr) inSame.add(m.id);
   }
-  // 部分重疊：同類型、共線、範圍重疊超過 50 mm
-  const rest = lin.filter((m) => !inSame.has(m.id));
+  // 部分重疊：同類型、共線、範圍重疊超過 50 mm（只檢查直線構件）
+  const rest = lin.filter((m) => !inSame.has(m.id) && !m.path?.length && !m.arc);
   const bucket = new Map<string, Member[]>();
   for (const m of rest) {
     const d = norm(sub(m.end, m.start));
@@ -152,8 +154,82 @@ export function magneticGridUpdate(members: Member[], old: Grid, next: Grid, tol
     const e = mapPoint(m.end);
     const pts = m.points?.map((p) => mapPoint(p) ?? p);
     const ptsChanged = m.points?.some((p, i) => pts![i] !== p);
-    if (!s && !e && !ptsChanged) continue;
-    moved.push({ ...m, start: s ?? m.start, end: e ?? m.end, points: pts });
+    const path = m.path?.map((p) => mapPoint(p) ?? p);
+    const pathChanged = m.path?.some((p, i) => path![i] !== p);
+    // 曲梁弧上點：本身在軸線上就跟著軸線；否則兩端同位移時一起平移
+    let arc = m.arc;
+    if (m.arc) {
+      const a = mapPoint(m.arc);
+      if (a) arc = a;
+      else if (s && e) {
+        const ds = sub(s, m.start);
+        const de = sub(e, m.end);
+        if (dist(ds, de) < 0.01) arc = round3(add(m.arc, ds));
+      }
+    }
+    if (!s && !e && !ptsChanged && !pathChanged && arc === m.arc) continue;
+    moved.push({ ...m, start: s ?? m.start, end: e ?? m.end, points: pts, path, arc });
   }
   return moved;
+}
+
+const ZERO = { dx: 0, dy: 0, dz: 0 };
+
+/** 依頂點產生直線或折梁（頂點 ≥ 3 才有 path） */
+function fromPoints(m: Member, pts: V3[], keepStartOff: boolean, keepEndOff: boolean): Member {
+  return {
+    ...m,
+    id: uid('m'),
+    start: pts[0],
+    end: pts[pts.length - 1],
+    path: pts.length > 2 ? pts.slice(1, -1) : undefined,
+    offStart: keepStartOff ? m.offStart : ZERO,
+    offEnd: keepEndOff ? m.offEnd : ZERO,
+    startRef: keepStartOff ? m.startRef : undefined,
+    endRef: keepEndOff ? m.endRef : undefined,
+    mark: undefined,
+  };
+}
+
+function splitPoly(m: Member, p: V3): [Member, Member] | null {
+  const pts = [m.start, ...(m.path ?? []), m.end];
+  let bi = -1;
+  let bt = 0;
+  let bd = Infinity;
+  for (let i = 1; i < pts.length; i++) {
+    const t = closestT(p, pts[i - 1], pts[i]);
+    const d = dist(p, lerp(pts[i - 1], pts[i], t));
+    if (d < bd) {
+      bd = d;
+      bi = i;
+      bt = t;
+    }
+  }
+  const q = round3(lerp(pts[bi - 1], pts[bi], bt));
+  const a = [...pts.slice(0, bi), q].filter((x, i, arr) => i === 0 || dist(x, arr[i - 1]) >= 10);
+  const b = [q, ...pts.slice(bi)].filter((x, i, arr) => i === 0 || dist(x, arr[i - 1]) >= 10);
+  if (a.length < 2 || b.length < 2) return null;
+  return [fromPoints(m, a, true, false), fromPoints(m, b, false, true)];
+}
+
+function splitArc(m: Member, p: V3): [Member, Member] | null {
+  const arc = arcFrom3(m.start, m.arc!, m.end);
+  if (!arc) return null;
+  const d = sub(p, arc.center);
+  let th = Math.atan2(dot(d, arc.v), dot(d, arc.u));
+  if (th < 0) th += 2 * Math.PI;
+  if (th * arc.radius < 10 || (arc.sweep - th) * arc.radius < 10 || th > arc.sweep) return null;
+  const q = round3(arcPointAt(arc, th));
+  const a: Member = { ...m, id: uid('m'), end: q, arc: round3(arcPointAt(arc, th / 2)), offEnd: ZERO, endRef: undefined, mark: undefined };
+  const b: Member = { ...m, id: uid('m'), start: q, arc: round3(arcPointAt(arc, (th + arc.sweep) / 2)), offStart: ZERO, startRef: undefined, mark: undefined };
+  return [a, b];
+}
+
+/** 構件參考線的方向無關鍵（判斷完全重複用） */
+function pathKey(m: Member, tol: number): string {
+  const pts = m.arc ? [m.start, m.arc, m.end] : [m.start, ...(m.path ?? []), m.end];
+  const k = (q: V3) => q.map((v) => Math.round(v / tol)).join(',');
+  const f = pts.map(k).join('|');
+  const r = [...pts].reverse().map(k).join('|');
+  return (m.arc ? 'A' : '') + (f < r ? f : r);
 }

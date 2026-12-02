@@ -12,6 +12,7 @@ import { HelpDialog, InfoDialog, InstallDialog, ProjectsDialog } from './dialogs
 import { ProfileBrowserHost } from './dialogs/ProfileBrowser';
 import { ReportDialog } from './dialogs/ReportDialog';
 import { PropertyWindow } from './PropertyPanel';
+import { SnapMenu } from './SnapControls';
 import { Ribbon } from './Ribbon';
 import { StatusBar } from './StatusBar';
 import { ui } from './ui';
@@ -58,6 +59,7 @@ export function App() {
         <ViewsArea />
       </div>
       <PropertyWindow />
+      <SnapMenu />
       <StatusBar />
       <Dialogs />
       <RecogHost />

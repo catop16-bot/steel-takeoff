@@ -27,6 +27,8 @@ export function defaultToolSettings(): Record<ToolKey, MemberDefaults> {
     brace: { name: '斜撐', profile: 'H200x200x8x12', material: 'SN400B', cls: 7, prefix: 'BR', pos: { ...POS_MIDDLE } },
     purlin: { name: '桁條', profile: 'C150x65x20x2.3', material: 'SSC400', cls: 6, prefix: 'P', pos: { ...POS_BEAM } },
     plate: { name: '鋼板', profile: 'PL12', material: 'SS400', cls: 8, prefix: 'PL', pos: { ...POS_MIDDLE, depth: 'behind' } },
+    polybeam: { name: '折梁', profile: 'H400x200x8x13', material: 'SN400B', cls: 5, prefix: 'B', pos: { ...POS_BEAM }, memberType: 'beam' },
+    curvedbeam: { name: '曲梁', profile: 'H400x200x8x13', material: 'SN400B', cls: 5, prefix: 'B', pos: { ...POS_BEAM }, memberType: 'beam' },
   };
 }
 
@@ -87,6 +89,7 @@ export function newProject(name = '新專案'): Project {
     drawings: [],
     schedule: [],
     customMaterials: [],
+    constructions: [],
   };
   p.views = defaultViews(p);
   for (const k of Object.keys(p.settings.defaults) as ToolKey[]) {
@@ -131,6 +134,7 @@ export function migrateProject(raw: any): Project {
   p.members ??= [];
   p.views ??= defaultViews(p);
   p.customMaterials ??= [];
+  p.constructions ??= [];
   p.drawings ??= [];
   p.schedule ??= [];
   for (const m of p.members) {

@@ -1,5 +1,5 @@
 import { signal } from '@preact/signals';
-import { MEMBER_TYPES, type ToolKey } from '../model/types';
+import { TOOL_KEYS, type ToolKey } from '../model/types';
 import { isTyping } from '../view3d/viewer';
 import { app } from './core';
 
@@ -27,7 +27,7 @@ export function openToolProps(t: ToolKey) {
   openProps();
 }
 
-export const isMemberTool = (t: string): t is ToolKey => (MEMBER_TYPES as readonly string[]).includes(t);
+export const isMemberTool = (t: string): t is ToolKey => (TOOL_KEYS as readonly string[]).includes(t);
 
 /** Esc 關閉屬性視窗（優先於其他 Esc 行為）；N 開關屬性視窗 */
 export function setupPropKeys() {

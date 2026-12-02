@@ -31,6 +31,7 @@ export const COLORS = {
   level: '#2e9e5b',
   error: '#ff1744',
   preview: '#ff6d00',
+  construction: '#c2185b',
   bgPlan: '#eef2f6',
   bg3d: '#dfe7ef',
 };

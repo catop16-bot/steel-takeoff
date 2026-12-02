@@ -29,6 +29,8 @@ export function syncViews(p: Pick<Project, 'grids' | 'levels' | 'views'>): ViewD
       }
     }
   }
+  // 自訂視圖（三點、構件視圖）不受軸線、高程變動影響，原樣保留
+  out.push(...p.views.filter((v) => v.kind === 'custom'));
   return out;
 }
 
@@ -95,6 +97,19 @@ export function commitLevels(levels: Level[], label: string) {
         const d = ds || de;
         n.points = m.points.map((q) => [q[0], q[1], q[2] + d]);
       }
+      // 折梁頂點依沿線位置內插高程變化；曲梁弧上點取兩端平均
+      if (m.path?.length) {
+        const pts = [m.start, ...m.path, m.end];
+        const segLen = pts.slice(1).map((q, i) => Math.hypot(q[0] - pts[i][0], q[1] - pts[i][1], q[2] - pts[i][2]));
+        const total = segLen.reduce((x, y) => x + y, 0) || 1;
+        let acc = 0;
+        n.path = m.path.map((q, i) => {
+          acc += segLen[i];
+          const t = acc / total;
+          return [q[0], q[1], q[2] + ds + (de - ds) * t];
+        });
+      }
+      if (m.arc) n.arc = [m.arc[0], m.arc[1], m.arc[2] + (ds + de) / 2];
       changes.push({ coll: 'members', id: m.id, before: m, after: n });
     }
   }
@@ -120,7 +135,7 @@ export function sortedViews(p: Pick<Project, 'grids' | 'levels' | 'views'>): Vie
     for (const a of g.ys) axisOrder.set(`${g.id}|y|${a.label}`, k++);
     for (const a of g.xs) axisOrder.set(`${g.id}|x|${a.label}`, k++);
   }
-  const rank = (v: ViewDef) => (v.kind === '3d' ? 0 : v.kind === 'plan' ? 1 : 2);
+  const rank = (v: ViewDef) => (v.kind === '3d' ? 0 : v.kind === 'plan' ? 1 : v.kind === 'elevation' ? 2 : 3);
   const key = (v: ViewDef) =>
     v.kind === 'plan' ? (lv.get(v.levelId ?? '') ?? 0) : v.kind === 'elevation' && v.gridRef ? (axisOrder.get(`${v.gridRef.gridId}|${v.gridRef.dir}|${v.gridRef.label}`) ?? 1e9) : 0;
   return [...p.views].sort((a, b) => rank(a) - rank(b) || key(a) - key(b));

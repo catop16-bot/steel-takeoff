@@ -5,35 +5,23 @@ import { levelAt, levelBelow } from '../geom/grid';
 import { add, addScaled, dist, norm, round3, scale, sub, type V3 } from '../geom/vec';
 import { newMember } from '../model/defaults';
 import { store } from '../model/store';
-import { MEMBER_TYPE_LABEL, type Member, type MemberType } from '../model/types';
-import { COLORS } from '../view3d/colors';
+import { MEMBER_TYPE_LABEL, type Construction, type Member, type MemberType } from '../model/types';
 import { ghostMember } from '../view3d/members';
 import { disposeGroup } from '../view3d/overlay';
 import { isTyping, type Pane, type PaneEvent, type PointerHandler, type Viewer } from '../view3d/viewer';
 import { findSnap, SNAP_LABEL, type Snap } from './snap';
-import { mirrorFn, rotateFn, splitMember, transformMember, translate } from '../model/edit';
+import { snapMenuAt, snapOnce } from '../app/snapSettings';
+import { CurvedBeamTool, PolybeamTool } from './beamTools';
+import { ExtendTool, FitEndTool } from './modifyTools';
+import { ClipTool, PlaneTool } from './viewTools';
+import { CAlongTool, CCircle3Tool, CCircleTool, CDivideTool, CExtTool, CIntTool, CLineTool, CParallelTool, CPerpTool, CPointTool, CProjTool } from './constructionTools';
+import { mirrorFn, rotateFn, splitMember, translate } from '../model/edit';
 import { solveAlignment, worldToPlane } from '../drawing/placement';
+import { defaultsOf, levelZ, previewLine, previewMembers, previewPolyline, previewSelection, type Tool } from './base';
+import { deleteSelection, selectAllVisible, selectionLabel, transformSelection } from '../model/selection';
+import { applyConstructionHandle, applyMemberHandle, type Handle } from '../model/handles';
 
-interface Tool {
-  id: ToolId;
-  start(): void;
-  pointer(e: PaneEvent, snap: Snap | null): void;
-  /** 右鍵或 Enter：完成 */
-  finish(): void;
-  /** Esc：中斷 */
-  cancel(): void;
-  /** 數值輸入產生的點 */
-  point?(p: V3, pane: Pane): void;
-  /** 目前的參考點（數值輸入的相對基準） */
-  base?(): V3 | undefined;
-  /** 限制鎖點來源 */
-  snapOnly?(): 'model' | 'drawing' | undefined;
-  /** 工具專用按鍵，回傳 true 表示已處理 */
-  key?(k: string): boolean;
-  /** 工具自行處理數值輸入（例如旋轉角度），回傳 true 表示已處理 */
-  numericInput?(text: string): boolean;
-  usesSnap: boolean;
-}
+export type { Tool };
 
 export class Controller implements PointerHandler {
   private viewer: Viewer;
@@ -62,6 +50,24 @@ export class Controller implements PointerHandler {
       mirror: new MirrorTool(this, viewer),
       rotate: new RotateTool(this, viewer),
       split: new SplitTool(this, viewer),
+      cpoint: new CPointTool(this, viewer),
+      cline: new CLineTool(this, viewer),
+      cparallel: new CParallelTool(this, viewer),
+      cperp: new CPerpTool(this, viewer),
+      ccircle: new CCircleTool(this, viewer),
+      ccircle3: new CCircle3Tool(this, viewer),
+      cdivide: new CDivideTool(this, viewer),
+      calong: new CAlongTool(this, viewer),
+      cint: new CIntTool(this, viewer),
+      cext: new CExtTool(this, viewer),
+      cproj: new CProjTool(this, viewer),
+      extend: new ExtendTool(this, viewer),
+      fitend: new FitEndTool(this, viewer),
+      clip: new ClipTool(this, viewer),
+      viewplane: new PlaneTool(this, viewer, 'view'),
+      workplane: new PlaneTool(this, viewer, 'work'),
+      polybeam: new PolybeamTool(this, viewer),
+      curvedbeam: new CurvedBeamTool(this, viewer),
     };
     this.tool = this.tools.select;
     this.tool.start();
@@ -74,6 +80,7 @@ export class Controller implements PointerHandler {
     this.tool = this.tools[id];
     ui.tool.value = id;
     ui.numeric.value = '';
+    snapOnce.value = null;
     this.tool.start();
     // 屬性視窗沒開時，提醒怎麼設定斷面等預設屬性
     if (isMemberTool(id) && !propOpen.peek()) ui.prompt.value += '（雙擊工具按鈕或按 N 設定斷面）';
@@ -113,6 +120,7 @@ export class Controller implements PointerHandler {
       snap = findSnap(this.viewer, e.pane, e.px, e.py, { prev: this.tool.base?.(), only: this.tool.snapOnly?.() });
       this.lastSnap = snap;
       this.showMarker(e.pane, snap);
+      this.showGuide(snap, e.pane);
       ui.cursor.value = snap?.p ?? null;
       ui.snapKind.value = snap ? SNAP_LABEL[snap.kind] : '';
     } else if (e.type === 'leave') {
@@ -123,11 +131,19 @@ export class Controller implements PointerHandler {
       ui.snapKind.value = '';
     }
     if (e.type === 'up' && e.button === 2) {
+      // Shift＋右鍵：臨時鎖點選單（只對下一點有效）
+      if (e.shift) {
+        const r = e.pane.el.getBoundingClientRect();
+        snapMenuAt.value = { x: r.left + e.px, y: r.top + e.py, mode: 'once' };
+        return;
+      }
       this.tool.finish();
       this.viewer.requestRender();
       return;
     }
     this.tool.pointer(e, snap);
+    // 臨時鎖點用過一次就恢復
+    if (e.type === 'up' && e.button === 0 && snap && snapOnce.peek()) snapOnce.value = null;
     this.viewer.requestRender();
   }
 
@@ -138,9 +154,34 @@ export class Controller implements PointerHandler {
       el.style.display = 'none';
       return;
     }
-    el.style.display = '';
+    // CSS 預設 display:none，必須明確設成 block 才會顯示
+    el.style.display = 'block';
     el.className = `snap-marker snap-${s.kind}`;
     el.style.transform = `translate(${s.sx}px, ${s.sy}px)`;
+    const label = SNAP_LABEL[s.kind];
+    if (el.dataset.tip !== label) {
+      el.dataset.tip = label;
+      el.innerHTML = `<span class="snap-tip">${label}</span>`;
+    }
+  }
+
+  /** 延伸線導引（虛線） */
+  private showGuide(s: Snap | null, pane: Pane) {
+    const g = this.viewer.guides;
+    for (const c of [...g.children]) {
+      g.remove(c);
+      disposeGroup(c);
+    }
+    if (!s?.guide) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([...s.guide[0], ...s.guide[1]], 3));
+    // 虛線長度換算成螢幕上約 6 px 實線、4 px 空白
+    const wpp = pane.vs?.worldPerPixel() ?? 10;
+    const line = new THREE.Line(geo, new THREE.LineDashedMaterial({ color: '#c25bc9', dashSize: 6 * wpp, gapSize: 4 * wpp, depthTest: false, transparent: true }));
+    line.computeLineDistances();
+    line.renderOrder = 21;
+    line.frustumCulled = false;
+    g.add(line);
   }
 
   // ---- 預覽 ----
@@ -192,14 +233,25 @@ export class Controller implements PointerHandler {
     }
     if (mod && (k === 'a' || k === 'A')) {
       e.preventDefault();
-      store.select(store.p.members.map((m) => m.id));
+      selectAllVisible();
       return;
     }
     if (mod) return;
     const num = ui.numeric.peek();
     if (k === 'Escape') {
+      if (snapMenuAt.peek()) {
+        snapMenuAt.value = null;
+        return;
+      }
+      if (snapOnce.peek()) {
+        snapOnce.value = null;
+        return;
+      }
       if (num) ui.numeric.value = '';
-      else if (this.tool.id !== 'select') this.setTool('select');
+      else if (this.tool.busy?.()) {
+        this.tool.cancel();
+        this.clearPreview();
+      } else if (this.tool.id !== 'select') this.setTool('select');
       else {
         this.tool.cancel();
         store.select([]);
@@ -218,12 +270,12 @@ export class Controller implements PointerHandler {
       return;
     }
     if ((k === 'Delete' || k === 'Backspace') && !num) {
-      const sel = store.selection.peek();
-      if (sel.size) store.remove('members', sel, `刪除 ${sel.size} 支構件`);
+      // 工具自己的刪除（例如剖切面工具刪除選取的剖切面）優先
+      if (!this.tool.key?.(k)) deleteSelection();
       e.preventDefault();
       return;
     }
-    if ((this.tool.point || this.tool.numericInput) && /^[0-9.,@\-]$/.test(k)) {
+    if ((this.tool.point || this.tool.numericInput) && (this.tool.wantsNumeric?.() ?? true) && /^[0-9.,@\-]$/.test(k)) {
       ui.numeric.value = num + k;
       e.preventDefault();
       return;
@@ -297,16 +349,97 @@ export class Controller implements PointerHandler {
 
 class SelectTool implements Tool {
   id: ToolId = 'select';
-  usesSnap = false;
   private down: { x: number; y: number; pane: Pane; shift: boolean; ctrl: boolean } | null = null;
+  /** 直接修改：拖曳中的把手（moved＝已拖動；click＝點一下後再點新位置） */
+  private drag: { h: Handle; x: number; y: number; moved: boolean; click: boolean } | null = null;
   constructor(
-    _c: Controller,
+    private c: Controller,
     private v: Viewer,
   ) {}
-  start() {
-    ui.prompt.value = '點選構件（雙擊開啟屬性）；左→右框選完整包含、右→左框選相交；Shift 加選、Ctrl 切換';
+  get usesSnap() {
+    return !!this.drag;
   }
-  pointer(e: PaneEvent) {
+  wantsNumeric() {
+    return !!this.drag;
+  }
+  busy() {
+    return !!this.drag;
+  }
+  base() {
+    return this.drag?.h.p;
+  }
+  start() {
+    this.drag = null;
+    ui.prompt.value = '點選構件（雙擊開啟屬性）；左→右框選完整包含、右→左框選相交；Shift 加選、Ctrl 切換；拖曳把手直接修改';
+  }
+  /** 把手移到 p 之後的物件（構件或輔助物件），不合理時 null */
+  private applied(p: V3): { member?: Member; construction?: Construction } | null {
+    const d = this.drag;
+    if (!d) return null;
+    if (d.h.ref.kind === 'member') {
+      const m = store.p.members.find((x) => x.id === d.h.ref.id);
+      const n = m && applyMemberHandle(m, d.h.ref, p, store.p.levels);
+      return n ? { member: n } : null;
+    }
+    const c = store.p.constructions.find((x) => x.id === d.h.ref.id);
+    const n = c && applyConstructionHandle(c, d.h.ref, p);
+    return n ? { construction: n } : null;
+  }
+  private previewDrag(p: V3) {
+    const r = this.applied(p);
+    const d = this.drag!;
+    const objs: THREE.Object3D[] = [previewLine(d.h.p, p)];
+    if (r?.member) {
+      const g = r.member.points?.length ? null : ghostMember(r.member);
+      if (g) objs.unshift(g);
+      objs.push(previewMembers([r.member], (q) => q));
+    } else if (r?.construction) objs.push(previewMembers([], (q) => q, [r.construction]));
+    this.c.setPreview(objs);
+  }
+  point(p: V3) {
+    if (!this.drag) return;
+    const r = this.applied(p);
+    if (r?.member) store.patchMembers([r.member.id], () => r.member!, `移動把手（${MEMBER_TYPE_LABEL[r.member.type]}）`);
+    else if (r?.construction) store.replace('constructions', [r.construction], '移動輔助物件把手');
+    else toast('位置不合理（長度為 0 或三點共線）');
+    this.endDrag();
+  }
+  private endDrag() {
+    this.drag = null;
+    this.c.clearPreview();
+    this.start();
+  }
+  pointer(e: PaneEvent, snap: Snap | null = null) {
+    if (this.drag) {
+      const d = this.drag;
+      if (e.type === 'move') {
+        if (Math.hypot(e.px - d.x, e.py - d.y) > 4) d.moved = true;
+        if (snap && (d.moved || d.click)) {
+          this.previewDrag(snap.p);
+          ui.snapKind.value = `${SNAP_LABEL[snap.kind]}　位移 ${Math.round(dist(d.h.p, snap.p))}`;
+        }
+        return;
+      }
+      if (e.type === 'up' && e.button === 0) {
+        if (!d.moved && !d.click) {
+          // 點一下把手：改成「再點新位置」模式（可輸入數值）
+          d.click = true;
+          ui.prompt.value = '移動把手：點選新位置，或輸入 @dx,dy,dz、距離後按 Enter；Esc 取消';
+          return;
+        }
+        if (snap) this.point(snap.p);
+      }
+      return;
+    }
+    if (e.type === 'down' && e.button === 0 && !e.shift && !e.ctrl) {
+      const h = this.v.pickHandle(e.pane, e.px, e.py);
+      if (h) {
+        this.drag = { h, x: e.px, y: e.py, moved: false, click: false };
+        this.down = null;
+        ui.prompt.value = '移動把手：拖到新位置放開（會鎖點）；Esc 取消';
+        return;
+      }
+    }
     if (e.type === 'dbl') {
       // 雙擊構件：開啟浮動屬性視窗（仿 Tekla）
       const hit = this.v.pick(e.pane, e.px, e.py);
@@ -338,7 +471,7 @@ class SelectTool implements Tool {
       }
       const hit = this.v.pick(e.pane, e.px, e.py);
       this.v.members.setHover(hit?.id ?? '');
-      e.pane.el.style.cursor = hit ? 'pointer' : 'default';
+      e.pane.el.style.cursor = this.v.pickHandle(e.pane, e.px, e.py) ? 'move' : hit ? 'pointer' : 'default';
       return;
     }
     if (e.type === 'up' && this.down) {
@@ -361,40 +494,11 @@ class SelectTool implements Tool {
   cancel() {
     this.down = null;
     for (const p of this.v.allPanes()) p.rubberEl.style.display = 'none';
+    if (this.drag) this.endDrag();
   }
 }
 
 // ---------------- 共用 ----------------
-
-function defaultsOf(t: MemberType) {
-  return store.p.settings.defaults[t];
-}
-
-function previewLine(a: V3, b: V3): THREE.Object3D {
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute([...a, ...b], 3));
-  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: COLORS.preview, depthTest: false, transparent: true }));
-  l.renderOrder = 20;
-  l.frustumCulled = false;
-  return l;
-}
-
-function previewPolyline(pts: V3[], closed = false): THREE.Object3D {
-  const arr: number[] = [];
-  for (const p of pts) arr.push(...p);
-  if (closed && pts.length) arr.push(...pts[0]);
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
-  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: COLORS.preview, depthTest: false, transparent: true }));
-  l.renderOrder = 20;
-  l.frustumCulled = false;
-  return l;
-}
-
-function levelZ(id: string | undefined, fallback: number): number {
-  const l = store.p.levels.find((x) => x.id === id);
-  return l ? l.elevation : fallback;
-}
 
 // ---------------- 柱 ----------------
 
@@ -825,26 +929,6 @@ class BoxTool implements Tool {
 
 // ---------------- 移動、複製、鏡射、旋轉、分割 ----------------
 
-function selectedMembers(): Member[] {
-  const sel = store.selection.peek();
-  return store.p.members.filter((m) => sel.has(m.id));
-}
-
-function previewMembers(ms: Member[], fn: (p: V3) => V3): THREE.Object3D {
-  const arr: number[] = [];
-  for (const m of ms.slice(0, 2000)) {
-    if (m.points?.length) {
-      for (let i = 0; i < m.points.length; i++) arr.push(...fn(m.points[i]), ...fn(m.points[(i + 1) % m.points.length]));
-    } else arr.push(...fn(m.start), ...fn(m.end));
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
-  const l = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: COLORS.preview, depthTest: false, transparent: true }));
-  l.renderOrder = 20;
-  l.frustumCulled = false;
-  return l;
-}
-
 class MoveCopyTool implements Tool {
   id: ToolId;
   usesSnap = true;
@@ -859,7 +943,7 @@ class MoveCopyTool implements Tool {
   start() {
     this.p1 = null;
     const n = store.selection.peek().size;
-    ui.prompt.value = n ? `${this.copy ? '複製' : '移動'} ${n} 支構件：選基準點` : '請先選取要' + (this.copy ? '複製' : '移動') + '的構件（Esc 結束）';
+    ui.prompt.value = n ? `${this.copy ? '複製' : '移動'} ${selectionLabel()}：選基準點` : '請先選取要' + (this.copy ? '複製' : '移動') + '的構件或輔助物件（Esc 結束）';
   }
   base() {
     return this.p1 ?? undefined;
@@ -868,14 +952,13 @@ class MoveCopyTool implements Tool {
     if (!store.selection.peek().size) return;
     if (e.type === 'move' && this.p1 && snap) {
       const d = sub(snap.p, this.p1);
-      this.c.setPreview([previewMembers(selectedMembers(), (p) => add(p, d)), previewLine(this.p1, snap.p)]);
+      this.c.setPreview([previewSelection((p) => add(p, d)), previewLine(this.p1, snap.p)]);
       ui.snapKind.value = `${SNAP_LABEL[snap.kind]}　位移 ${Math.round(dist(this.p1, snap.p))}`;
     }
     if (e.type === 'up' && e.button === 0 && snap) this.point(snap.p);
   }
   point(p: V3) {
-    const ms = selectedMembers();
-    if (!ms.length) return;
+    if (!store.selection.peek().size) return;
     if (!this.p1) {
       this.p1 = p;
       ui.prompt.value = `${this.copy ? '複製' : '移動'}：選目標點（或輸入 @dx,dy,dz、距離後按 Enter）`;
@@ -883,14 +966,7 @@ class MoveCopyTool implements Tool {
     }
     const d = sub(p, this.p1);
     if (Math.hypot(...d) < 0.01) return;
-    if (this.copy) {
-      const cs = ms.map((m) => transformMember(m, translate(d), { copy: true }));
-      store.add('members', cs, `複製 ${cs.length} 支構件`);
-      store.select(cs.map((m) => m.id));
-    } else {
-      const ids = new Set(ms.map((m) => m.id));
-      store.patchMembers(ids, (m) => transformMember(m, translate(d)), `移動 ${ms.length} 支構件`);
-    }
+    transformSelection(translate(d), { copy: this.copy, label: this.copy ? '複製' : '移動' });
     this.c.clearPreview();
     this.c.setTool('select');
   }
@@ -915,7 +991,7 @@ class MirrorTool implements Tool {
   start() {
     this.p1 = null;
     const n = store.selection.peek().size;
-    ui.prompt.value = n ? `鏡射複製 ${n} 支構件：選鏡射線第 1 點（在平面或立面視圖）` : '請先選取要鏡射的構件';
+    ui.prompt.value = n ? `鏡射複製 ${selectionLabel()}：選鏡射線第 1 點（在平面或立面視圖）` : '請先選取要鏡射的構件或輔助物件';
   }
   base() {
     return this.p1 ?? undefined;
@@ -925,7 +1001,7 @@ class MirrorTool implements Tool {
     if (!store.selection.peek().size) return;
     if (e.type === 'move' && this.p1 && snap && dist(this.p1, snap.p) > 1) {
       const f = mirrorFn(this.p1, snap.p, e.pane.vs!.plane.normal);
-      this.c.setPreview([previewMembers(selectedMembers(), f), previewLine(this.p1, snap.p)]);
+      this.c.setPreview([previewSelection(f), previewLine(this.p1, snap.p)]);
     }
     if (e.type === 'up' && e.button === 0 && snap) this.point(snap.p, e.pane);
   }
@@ -939,9 +1015,7 @@ class MirrorTool implements Tool {
     const vs = (pane ?? this.pane)?.vs;
     if (!vs) return;
     const f = mirrorFn(this.p1, p, vs.plane.normal);
-    const cs = selectedMembers().map((m) => transformMember(m, f, { copy: true, mirror: true }));
-    store.add('members', cs, `鏡射複製 ${cs.length} 支構件`);
-    store.select(cs.map((m) => m.id));
+    transformSelection(f, { copy: true, mirror: true, label: '鏡射複製' });
     this.c.clearPreview();
     this.c.setTool('select');
   }
@@ -966,7 +1040,7 @@ class RotateTool implements Tool {
   start() {
     this.center = null;
     const n = store.selection.peek().size;
-    ui.prompt.value = n ? `旋轉 ${n} 支構件：選旋轉中心（繞目前視圖的法向）` : '請先選取要旋轉的構件';
+    ui.prompt.value = n ? `旋轉 ${selectionLabel()}：選旋轉中心（繞目前視圖的法向）` : '請先選取要旋轉的構件或輔助物件';
   }
   pointer(e: PaneEvent, snap: Snap | null) {
     if (e.type === 'up' && e.button === 0 && snap && !this.center) {
@@ -984,8 +1058,7 @@ class RotateTool implements Tool {
       return true;
     }
     const f = rotateFn(this.center, this.axis, deg);
-    const ms = selectedMembers();
-    store.patchMembers(new Set(ms.map((m) => m.id)), (m) => transformMember(m, f), `旋轉 ${ms.length} 支構件 ${deg}°`);
+    transformSelection(f, { label: `旋轉 ${deg}°` });
     this.c.setTool('select');
     return true;
   }
